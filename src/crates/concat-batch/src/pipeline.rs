@@ -34,12 +34,13 @@ use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::ai::{Ai, AiFile};
 use crate::analysis::{self, Analysis, ScreenText};
 use crate::cover::{self, Cover};
 use crate::download::{self, DownloadError};
 use crate::edges;
 use crate::fit::{self, Decision, Slot};
-use crate::gemini::{Client, FileRef, GeminiError};
+use crate::gemini::GeminiError;
 use crate::job::{Gender, JobSpec, JobState, Progress, Source, Step};
 use crate::lang::LanguageProfile;
 use crate::prompts;
@@ -49,8 +50,9 @@ use crate::script::{self, Script};
 pub struct Env {
     /// The editing API the project is built and exported through.
     pub api: Api,
-    /// Gemini, with the user's key and model.
-    pub gemini: Client,
+    /// The AI that reads the video and writes: Antigravity, the Gemini API,
+    /// or the first with the second behind it.
+    pub ai: Box<dyn Ai>,
     /// The output language.
     pub profile: LanguageProfile,
     /// PAO's config folder, where the prompts live.
@@ -126,6 +128,13 @@ type Done = Result<(), Stop>;
 /// Runs `spec` to its end, or to the first step that cannot finish,
 /// reporting progress as it goes.
 pub fn run(spec: &JobSpec, env: &mut Env, report: &mut dyn FnMut(Progress)) -> JobState {
+    let state = run_steps(spec, env, report);
+    // Uploads and scratch copies are the job's alone.
+    env.ai.finish();
+    state
+}
+
+fn run_steps(spec: &JobSpec, env: &mut Env, report: &mut dyn FnMut(Progress)) -> JobState {
     let batch = spec.project_dir.join("batch");
     if let Err(e) = std::fs::create_dir_all(&batch) {
         return JobState::Failed(format!("{}: {e}", batch.display()));
@@ -384,15 +393,30 @@ impl Job<'_> {
         }
     }
 
-    /// Uploads `file` to Gemini; a cancel during or after is a cancel.
-    fn upload(&self, file: &Path) -> Result<FileRef, Stop> {
-        let cancel = &*self.env.cancel;
-        let gemini = &self.env.gemini;
-        let uploaded = gemini.with_retries(|| gemini.upload(file, "video/mp4", cancel));
+    /// Makes `file` ready for the AI (an upload, or a copy beside
+    /// Antigravity); a cancel during or after is a cancel.
+    fn upload(&mut self, file: &Path) -> Result<AiFile, Stop> {
+        let env = &mut *self.env;
+        let uploaded = env.ai.prepare(file, "video/mp4", &env.cancel);
         if self.cancelled() {
             return Err(Stop::Cancelled);
         }
         Ok(uploaded?)
+    }
+
+    /// Asks the AI for JSON shaped by `schema`; a cancel during is a cancel.
+    fn ask_json(
+        &mut self,
+        prompt: &str,
+        files: &[AiFile],
+        schema: &serde_json::Value,
+    ) -> Result<serde_json::Value, Stop> {
+        let env = &mut *self.env;
+        let reply = env.ai.generate_json(prompt, files, schema, &env.cancel);
+        if self.cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        Ok(reply?)
     }
 
     fn analyze(&mut self) -> Done {
@@ -404,11 +428,8 @@ impl Job<'_> {
             "analyze",
             &[("text_language", &self.env.profile.gemini_text_language)],
         );
-        let gemini = &self.env.gemini;
         let schema = analysis::schema();
-        let reply = gemini.with_retries(|| {
-            gemini.generate_json(&prompt, std::slice::from_ref(&video), &schema)
-        })?;
+        let reply = self.ask_json(&prompt, std::slice::from_ref(&video), &schema)?;
         let duration = probe(&source)?.duration;
         let analysis = analysis::parse(reply, duration)?;
         write_json(&self.file(Step::Analyze.file()), &analysis)
@@ -428,9 +449,8 @@ impl Job<'_> {
                 ("analysis", &shown),
             ],
         );
-        let gemini = &self.env.gemini;
         let schema = script::schema();
-        let reply = gemini.with_retries(|| gemini.generate_json(&prompt, &[], &schema))?;
+        let reply = self.ask_json(&prompt, &[], &schema)?;
         let script = script::parse(reply, &analysis)?;
         write_json(&self.file(Step::Script.file()), &script)
     }
@@ -597,7 +617,7 @@ impl Job<'_> {
     }
 
     /// Segment `seg` written again by Gemini to be said in `seconds`.
-    fn rewrite(&self, analysis: &Analysis, seg: usize, seconds: f64) -> Result<String, Stop> {
+    fn rewrite(&mut self, analysis: &Analysis, seg: usize, seconds: f64) -> Result<String, Stop> {
         let mut one = analysis.clone();
         one.voice = vec![analysis.voice[seg].clone()];
         one.texts.clear();
@@ -613,9 +633,8 @@ impl Job<'_> {
                 ("analysis", &shown),
             ],
         );
-        let gemini = &self.env.gemini;
         let schema = script::schema();
-        let mut reply = gemini.with_retries(|| gemini.generate_json(&prompt, &[], &schema))?;
+        let mut reply = self.ask_json(&prompt, &[], &schema)?;
         // Only the voice line is asked for; texts are not this call's.
         reply
             .as_object_mut()
@@ -811,11 +830,8 @@ impl Job<'_> {
                 "verify",
                 &[("text_language", &self.env.profile.gemini_text_language)],
             );
-            let gemini = &self.env.gemini;
             let schema = analysis::texts_schema();
-            let reply = gemini.with_retries(|| {
-                gemini.generate_json(&prompt, std::slice::from_ref(&video), &schema)
-            })?;
+            let reply = self.ask_json(&prompt, std::slice::from_ref(&video), &schema)?;
             let leftovers = leftovers(analysis::parse(reply, info.duration)?, round);
             if leftovers.is_empty() {
                 log::info!("no old text left after {round} round(s)");
@@ -962,8 +978,8 @@ impl Job<'_> {
                 ("script", &said),
             ],
         );
-        let gemini = &self.env.gemini;
-        let text = gemini.with_retries(|| gemini.generate_text(&prompt, &[]))?;
+        let env = &mut *self.env;
+        let text = env.ai.generate_text(&prompt, &[], &env.cancel)?;
         let text = text.trim();
         let exports = self.spec.project_dir.join("exports");
         std::fs::create_dir_all(&exports).map_err(|e| format!("{}: {e}", exports.display()))?;
@@ -1612,8 +1628,10 @@ impl FrameReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::ApiAi;
     use crate::analysis::{Analysis, VoiceSeg};
-    use crate::job::{Gender, Source, Step};
+    use crate::gemini::Client;
+    use crate::job::{AiBackend, Gender, Source, Step};
     use crate::script::{Script, VoiceLine};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -1683,7 +1701,11 @@ mod tests {
         let profile = crate::lang::load(&config_dir).unwrap().remove(0);
         Env {
             api,
-            gemini: Client::new(base, "KEY".into(), "gemini-x".into()),
+            ai: Box::new(ApiAi::new(Client::new(
+                base,
+                "KEY".into(),
+                "gemini-x".into(),
+            ))),
             profile,
             config_dir,
             ytdlp: None,
@@ -1700,6 +1722,8 @@ mod tests {
             gender: Gender::Female,
             project_dir: dir.join("projects").join("j1"),
             gemini_model: "gemini-x".into(),
+            ai_backend: AiBackend::ApiKey,
+            agy_model: "gemini-4-carbon-medium".into(),
         }
     }
 
@@ -1850,6 +1874,12 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(
             !seen.iter().any(|l| l.contains("generateContent")),
+            "{seen:?}"
+        );
+        // The video uploaded before the cancel is not left with Google.
+        assert!(
+            seen.iter()
+                .any(|l| l.starts_with("DELETE /v1beta/files/a ")),
             "{seen:?}"
         );
         assert!(!spec.project_dir.join("batch/analysis.json").exists());

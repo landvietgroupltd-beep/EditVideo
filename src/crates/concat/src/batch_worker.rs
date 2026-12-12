@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use concat_batch::gemini::{Client, DEFAULT_ENDPOINT};
+use concat_batch::ai;
+use concat_batch::gemini::DEFAULT_ENDPOINT;
 use concat_batch::job::{JobSpec, JobState};
 use concat_batch::pipeline::{self, Env};
 use concat_batch::{download, lang};
@@ -114,14 +115,21 @@ fn outcome(state: &JobState) -> String {
 }
 
 /// What the pipeline runs with: the API over the project's folder alone,
-/// Gemini under the user's key, the language profile, yt-dlp and cookies.
+/// the AI the spec chooses (the user's logged-in Antigravity, with the
+/// Gemini API under their key behind it), the language profile, yt-dlp
+/// and cookies.
 fn environment(spec: &JobSpec, dirs: &concat_host::AppDirs) -> Result<Env, String> {
     let prefs = Preferences::load(dirs);
-    let key = gemini_key(&prefs, std::env::var(GEMINI_KEY_VARIABLE).ok()).ok_or_else(|| {
-        format!(
-            "no Gemini API key: add it in PAO's settings or set {GEMINI_KEY_VARIABLE} for the job"
-        )
-    })?;
+    let key = gemini_key(&prefs, std::env::var(GEMINI_KEY_VARIABLE).ok());
+    let agy = ai::agy_program();
+    let backend = ai::backend_for(
+        spec,
+        agy,
+        key,
+        DEFAULT_ENDPOINT,
+        spec.project_dir.join("batch").join("agy"),
+    )?;
+    log::info!("batch: job {} asks {}", spec.id, backend.name());
     let profile = lang::load(&dirs.config)?
         .into_iter()
         .find(|profile| profile.id == spec.language)
@@ -130,7 +138,7 @@ fn environment(spec: &JobSpec, dirs: &concat_host::AppDirs) -> Result<Env, Strin
     api.restrict_writes_to(vec![spec.project_dir.clone()]);
     Ok(Env {
         api,
-        gemini: Client::new(DEFAULT_ENDPOINT, key, spec.gemini_model.clone()),
+        ai: backend,
         profile,
         config_dir: dirs.config.clone(),
         ytdlp: download::ytdlp_program(),

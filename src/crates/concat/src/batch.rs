@@ -21,7 +21,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use concat_batch::download;
-use concat_batch::job::{Gender, JobSpec, JobState, Progress, Source, Step};
+use concat_batch::job::{
+    AiBackend, DEFAULT_AGY_MODEL, DEFAULT_GEMINI_MODEL, Gender, JobSpec, JobState, Progress,
+    Source, Step,
+};
 use concat_host::AppDirs;
 use serde::{Deserialize, Serialize};
 
@@ -29,8 +32,9 @@ use crate::prefs::Preferences;
 
 /// The state file, in the config folder.
 const FILE: &str = "batch.json";
-/// The Gemini model used when the settings name none.
-const DEFAULT_MODEL: &str = "gemini-2.5-pro";
+/// The Gemini API model used when the settings name none: a Flash model
+/// the free tier serves.
+const DEFAULT_MODEL: &str = DEFAULT_GEMINI_MODEL;
 /// Workers at once when the settings name no number.
 const DEFAULT_CONCURRENCY: usize = 3;
 /// The most workers the settings may ask for.
@@ -461,6 +465,8 @@ impl Supervisor {
             gender: tab.gender,
             project_dir: tab.project_dir.clone(),
             gemini_model: self.gemini_model.clone(),
+            ai_backend: AiBackend::default(),
+            agy_model: DEFAULT_AGY_MODEL.to_owned(),
         };
         let folder = tab.project_dir.join("batch");
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;

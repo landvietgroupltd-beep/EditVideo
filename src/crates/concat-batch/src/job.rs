@@ -39,8 +39,44 @@ pub struct JobSpec {
     pub gender: Gender,
     /// The project folder the job works in.
     pub project_dir: PathBuf,
-    /// The Gemini model that analyses and writes.
+    /// The Gemini API model that analyses and writes when the API key is
+    /// used.
+    #[serde(default = "default_gemini_model")]
     pub gemini_model: String,
+    /// Which AI answers: Antigravity, the API key, or the first with the
+    /// second behind it.
+    #[serde(default)]
+    pub ai_backend: AiBackend,
+    /// The model Antigravity answers with.
+    #[serde(default = "default_agy_model")]
+    pub agy_model: String,
+}
+
+/// The Gemini API model a job uses when none is named: a Flash model the
+/// free tier serves.
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash";
+/// The Antigravity model a job uses when none is named.
+pub const DEFAULT_AGY_MODEL: &str = "gemini-4-carbon-medium";
+
+fn default_gemini_model() -> String {
+    DEFAULT_GEMINI_MODEL.to_owned()
+}
+
+fn default_agy_model() -> String {
+    DEFAULT_AGY_MODEL.to_owned()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Which AI a job asks.
+pub enum AiBackend {
+    /// Antigravity when it is installed, with the API key behind it when
+    /// there is one; otherwise the API key.
+    #[default]
+    Auto,
+    /// The user's logged-in Antigravity CLI only.
+    Antigravity,
+    /// The Gemini API under the user's key only.
+    ApiKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,10 +189,21 @@ mod tests {
                 gender: Gender::Female,
                 project_dir: "C:/p".into(),
                 gemini_model: "gemini-2.5-pro".into(),
+                ai_backend: AiBackend::ApiKey,
+                agy_model: "gemini-4-carbon-low".into(),
             };
             let text = serde_json::to_string(&spec).unwrap();
             assert_eq!(serde_json::from_str::<JobSpec>(&text).unwrap(), spec);
         }
+    }
+
+    #[test]
+    fn an_old_job_file_gets_the_defaults() {
+        let old = r#"{"id":"j","source":{"File":"a.mp4"},"language":"ph","gender":"Male","project_dir":"p"}"#;
+        let spec: JobSpec = serde_json::from_str(old).unwrap();
+        assert_eq!(spec.ai_backend, AiBackend::Auto);
+        assert_eq!(spec.agy_model, "gemini-4-carbon-medium");
+        assert_eq!(spec.gemini_model, "gemini-3.5-flash");
     }
 
     #[test]

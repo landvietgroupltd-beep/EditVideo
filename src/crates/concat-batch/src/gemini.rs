@@ -252,6 +252,18 @@ impl Client {
         Ok(parts.iter().filter_map(|p| p["text"].as_str()).collect())
     }
 
+    /// Deletes an uploaded file (`files/abc`) Google would otherwise keep
+    /// for two days.
+    pub fn delete_file(&self, name: &str) -> Result<(), GeminiError> {
+        let url = format!("{}/v1beta/{name}", self.endpoint);
+        self.agent
+            .delete(&url)
+            .set("x-goog-api-key", &self.key)
+            .call()
+            .map_err(failure)?;
+        Ok(())
+    }
+
     /// The models this key can ask, by short name (`gemini-2.5-flash`).
     pub fn list_models(&self) -> Result<Vec<String>, GeminiError> {
         let mut names = Vec::new();
@@ -605,6 +617,20 @@ mod tests {
             .unwrap();
         assert_eq!(file.uri, "u");
         assert_eq!(server.join().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn an_upload_is_deleted_by_name() {
+        let (listener, base) = bind();
+        let server = stand_in(listener, vec![reply(200, "{}")]);
+        client(&base).delete_file("files/abc").unwrap();
+        let seen = server.join().unwrap();
+        assert!(
+            seen[0].0.starts_with("DELETE /v1beta/files/abc "),
+            "{}",
+            seen[0].0
+        );
+        assert!(!seen[0].0.lines().next().unwrap().contains("SECRET"));
     }
 
     #[test]
