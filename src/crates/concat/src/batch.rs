@@ -18,6 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use concat_batch::download;
 use concat_batch::job::{Gender, JobSpec, JobState, Progress, Source, Step};
@@ -34,6 +35,8 @@ const DEFAULT_MODEL: &str = "gemini-2.5-pro";
 const DEFAULT_CONCURRENCY: usize = 3;
 /// The most workers the settings may ask for.
 const MAX_CONCURRENCY: usize = 8;
+/// The longest `batch.json` goes without progress it has not saved.
+const PROGRESS_SAVE_EVERY: Duration = Duration::from_secs(2);
 /// The environment variable that names a program to run in place of this
 /// executable as the worker; the tests' fake worker.
 const WORKER_VARIABLE: &str = "CONCAT_BATCH_WORKER";
@@ -105,6 +108,10 @@ enum Event {
 struct Worker {
     child: Child,
     serial: u64,
+    /// The write end of the worker's standard input, kept open for as long
+    /// as this window lives: the worker cancels itself when it closes.
+    _stdin: Option<std::process::ChildStdin>,
+    pid_file: PathBuf,
 }
 
 /// A page-source download under way.
@@ -128,6 +135,9 @@ pub struct Supervisor {
     tx: Sender<Event>,
     rx: Receiver<Event>,
     serial: u64,
+    /// Progress that is not yet in `batch.json`.
+    dirty: bool,
+    last_save: Instant,
 }
 
 impl Supervisor {
@@ -153,7 +163,13 @@ impl Supervisor {
             Ok(bytes) => serde_json::from_slice::<Saved>(&bytes)
                 .map(|s| s.tabs)
                 .unwrap_or_else(|e| {
-                    log::warn!("batch: {FILE} did not read: {e}");
+                    // Kept for the person to look at, not written over.
+                    let bad = config.join(format!("{FILE}.bad"));
+                    log::warn!(
+                        "batch: {FILE} did not read ({e}); kept as {}",
+                        bad.display()
+                    );
+                    let _ = std::fs::rename(config.join(FILE), bad);
                     Vec::new()
                 }),
             Err(_) => Vec::new(),
@@ -177,6 +193,8 @@ impl Supervisor {
             tx,
             rx,
             serial: 0,
+            dirty: false,
+            last_save: Instant::now(),
         }
     }
 
@@ -268,8 +286,11 @@ impl Supervisor {
             .iter_mut()
             .find(|t| t.id == id)
             .ok_or("no such tab")?;
-        if self.workers.contains_key(id) || self.fetches.contains_key(id) {
-            return Err("the tab is busy".into());
+        if tab.state != JobState::NeedsSource
+            || self.workers.contains_key(id)
+            || self.fetches.contains_key(id)
+        {
+            return Err("the tab does not need a page source".into());
         }
         let url = download::video_urls_in_source(html)
             .into_iter()
@@ -306,6 +327,7 @@ impl Supervisor {
     /// workers run, and saves `batch.json` when anything changed.
     pub fn tick(&mut self) -> Vec<TabChange> {
         let mut changed: Vec<String> = Vec::new();
+        let mut structural = false;
         let note = |id: &str, changed: &mut Vec<String>| {
             if !changed.iter().any(|c| c == id) {
                 changed.push(id.to_owned());
@@ -321,8 +343,13 @@ impl Supervisor {
                     if self.workers.get(&id).is_some_and(|w| w.serial == serial)
                         && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
                     {
-                        tab.state = JobState::Running(progress.step);
+                        let state = JobState::Running(progress.step);
+                        if tab.state != state {
+                            structural = true;
+                            tab.state = state;
+                        }
                         tab.step_fraction = progress.fraction.clamp(0.0, 1.0);
+                        self.dirty = true;
                         note(&id, &mut changed);
                     }
                 }
@@ -342,6 +369,7 @@ impl Supervisor {
                                     tab.state = JobState::Failed(message);
                                 }
                             }
+                            structural = true;
                             note(&id, &mut changed);
                         }
                     }
@@ -359,9 +387,12 @@ impl Supervisor {
             })
             .collect();
         for (id, code) in exited {
-            self.workers.remove(&id);
+            if let Some(worker) = self.workers.remove(&id) {
+                let _ = std::fs::remove_file(&worker.pid_file);
+            }
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                 finish(tab, code);
+                structural = true;
                 note(&id, &mut changed);
             }
         }
@@ -385,10 +416,13 @@ impl Supervisor {
                     tab.state = JobState::Failed(message);
                 }
             }
+            structural = true;
             note(&id, &mut changed);
         }
 
-        if !changed.is_empty() {
+        // A change of state is saved at once; progress alone at most every
+        // couple of seconds, since a worker reports many times a second.
+        if structural || (self.dirty && self.last_save.elapsed() >= PROGRESS_SAVE_EVERY) {
             self.save();
         }
         changed.into_iter().map(|id| TabChange { id }).collect()
@@ -417,6 +451,9 @@ impl Supervisor {
         // A result left by an earlier run is not this run's.
         let _ = std::fs::remove_file(folder.join(crate::batch_worker::RESULT_FILE));
 
+        let pid_file = folder.join(PID_FILE);
+        kill_stale_worker(&pid_file);
+
         let program = match &self.worker_program {
             Some(program) => program.clone(),
             None => std::env::current_exe().map_err(|e| format!("current exe: {e}"))?,
@@ -427,7 +464,8 @@ impl Supervisor {
             None => command.arg("--batch-job").arg(&job),
         };
         command
-            .stdin(Stdio::null())
+            .env(crate::batch_worker::PARENT_PIPE_VARIABLE, "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         #[cfg(windows)]
@@ -446,12 +484,25 @@ impl Supervisor {
             .map_err(|e| format!("could not start the worker: {e}"))?;
         self.serial += 1;
         let serial = self.serial;
+        if let Err(e) = std::fs::write(&pid_file, child.id().to_string()) {
+            log::warn!("batch: could not write {}: {e}", pid_file.display());
+        }
+        let stdin = child.stdin.take();
         if let Some(stdout) = child.stdout.take() {
             let tx = self.tx.clone();
             let id = id.to_owned();
             std::thread::spawn(move || {
-                for line in std::io::BufReader::new(stdout).lines() {
-                    let Ok(line) = line else { break };
+                // Bytes, not `lines()`: a line that is not UTF-8 must not end
+                // the reading, or the pipe fills and the worker hangs.
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut raw = Vec::new();
+                loop {
+                    raw.clear();
+                    match reader.read_until(b'\n', &mut raw) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let line = String::from_utf8_lossy(&raw);
                     if let Some(progress) = Progress::parse(&line) {
                         let event = Event::Progress {
                             id: id.clone(),
@@ -467,7 +518,15 @@ impl Supervisor {
         }
         tab.state = JobState::Running(Step::Download);
         tab.step_fraction = 0.0;
-        self.workers.insert(id.to_owned(), Worker { child, serial });
+        self.workers.insert(
+            id.to_owned(),
+            Worker {
+                child,
+                serial,
+                _stdin: stdin,
+                pid_file,
+            },
+        );
         Ok(())
     }
 
@@ -476,12 +535,14 @@ impl Supervisor {
         if let Some(fetch) = self.fetches.remove(id) {
             fetch.cancel.store(true, Ordering::Relaxed);
         }
-        if let Some(mut worker) = self.workers.remove(id) {
-            kill_tree(&mut worker.child);
+        if let Some(worker) = self.workers.remove(id) {
+            end_worker(worker);
         }
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
+        self.dirty = false;
+        self.last_save = Instant::now();
         let saved = Saved {
             tabs: self.tabs.clone(),
         };
@@ -505,9 +566,118 @@ impl Drop for Supervisor {
         for fetch in self.fetches.values() {
             fetch.cancel.store(true, Ordering::Relaxed);
         }
-        for (_, mut worker) in self.workers.drain() {
-            kill_tree(&mut worker.child);
+        for (_, worker) in self.workers.drain() {
+            end_worker(worker);
         }
+    }
+}
+
+/// Ends the worker without making the caller wait: closing its input tells
+/// it the window is gone, and the kill (`taskkill` and the wait for the
+/// process) runs on a thread of its own. Should the window exit first, the
+/// closed input is what stops the worker.
+fn end_worker(worker: Worker) {
+    let Worker {
+        mut child,
+        _stdin,
+        pid_file,
+        ..
+    } = worker;
+    drop(_stdin);
+    let spawned = std::thread::Builder::new()
+        .name("batch-kill".into())
+        .spawn(move || {
+            kill_tree(&mut child);
+            let _ = std::fs::remove_file(&pid_file);
+        });
+    if let Err(e) = spawned {
+        log::warn!("batch: could not start the kill thread: {e}");
+    }
+}
+
+/// The file in a job's batch folder that holds its worker's process id.
+const PID_FILE: &str = "worker.pid";
+
+/// A worker an earlier window left behind (it crashed, so nothing killed
+/// its workers) must not run beside the one about to start. If `pid_file`
+/// names a live process that is this program, it is ended.
+fn kill_stale_worker(pid_file: &Path) {
+    let Some(pid) = std::fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+    else {
+        return;
+    };
+    let ours = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    let running = process_name(pid).map(|n| n.to_lowercase());
+    if let (Some(ours), Some(running)) = (ours, running)
+        && (running == ours || ours.starts_with(&running))
+    {
+        log::warn!("batch: ending worker {pid} left by an earlier run");
+        kill_pid(pid);
+    }
+    let _ = std::fs::remove_file(pid_file);
+}
+
+/// The executable name of process `pid`, when it is running.
+fn process_name(pid: u32) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        // `"PAO.exe","1234","Console",...`, or an information line.
+        let text = String::from_utf8_lossy(&out.stdout);
+        let first = text.lines().next()?.trim();
+        let name = first.strip_prefix('"')?.split('"').next()?;
+        let id = first.split("\",\"").nth(1)?.trim_matches('"');
+        (id == pid.to_string()).then(|| name.to_owned())
+    }
+    #[cfg(unix)]
+    {
+        let out = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let name = text.trim().rsplit('/').next()?.to_owned();
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+/// Ends process `pid` and what it started.
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -543,25 +713,7 @@ fn finish(tab: &mut Tab, code: Option<i32>) {
 /// Elsewhere the worker is its own process group (see `spawn`) and the
 /// group gets SIGKILL.
 fn kill_tree(child: &mut Child) {
-    let pid = child.id();
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    kill_pid(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -786,6 +938,144 @@ mod tests {
         assert!(marker.exists());
         assert!(dir.join("batch/job.json").exists());
         assert!(s.workers.is_empty());
+    }
+
+    /// Waits up to ten seconds for `done` to hold, ticking as it goes.
+    fn tick_until(s: &mut Supervisor, mut done: impl FnMut(&Supervisor) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            s.tick();
+            if done(s) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// A worker that reports Analyze at 0.5, prints a line that is not
+    /// UTF-8, reports Analyze at 0.8, waits a moment, writes `Done` as its
+    /// result and exits 0.
+    fn talking_worker(dir: &Path, project: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
+        let result = project.join("batch").join("result.json");
+        let first = r#"{"step":"Analyze","fraction":0.5,"message":"a"}"#;
+        let second = r#"{"step":"Analyze","fraction":0.8,"message":"b"}"#;
+        #[cfg(windows)]
+        {
+            let script = dir.join("talk.ps1");
+            let text = format!(
+                "$o = [Console]::OpenStandardOutput()\n\
+                 function Say($t) {{ $b = [Text.Encoding]::UTF8.GetBytes($t + \"`n\"); $o.Write($b, 0, $b.Length); $o.Flush() }}\n\
+                 Say '{first}'\n\
+                 $bad = [byte[]](0xff, 0xfe, 0x80, 10); $o.Write($bad, 0, 4); $o.Flush()\n\
+                 Say '{second}'\n\
+                 Start-Sleep -Milliseconds 1500\n\
+                 Set-Content -Path '{}' -Value '\"Done\"' -Encoding ascii\n\
+                 exit 0\n",
+                result.display()
+            );
+            std::fs::write(&script, text).unwrap();
+            let args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"];
+            let mut args: Vec<std::ffi::OsString> = args.map(Into::into).to_vec();
+            args.push(script.into());
+            ("powershell.exe".into(), args)
+        }
+        #[cfg(unix)]
+        {
+            let script = dir.join("talk.sh");
+            let text = format!(
+                "printf '%s\\n' '{first}'\nprintf '\\377\\376\\200\\n'\nprintf '%s\\n' '{second}'\n\
+                 sleep 1.5\nprintf '\"Done\"' > '{}'\nexit 0\n",
+                result.display()
+            );
+            std::fs::write(&script, text).unwrap();
+            ("sh".into(), vec![script.into()])
+        }
+    }
+
+    #[test]
+    fn worker_output_is_read_past_bad_bytes_and_exit_is_reaped() {
+        let scratch = Scratch::new("talk");
+        let mut s = supervisor(&scratch, 3);
+        s.add(links(1), "ph", Gender::Female, true);
+        let (program, args) = talking_worker(&scratch.0, &s.tabs()[0].project_dir);
+        s.worker_program = Some(program);
+        s.worker_args = Some(args);
+        // The second report comes after the line that is not UTF-8.
+        assert!(
+            tick_until(&mut s, |s| {
+                s.tabs()[0].state == JobState::Running(Step::Analyze)
+                    && (s.tabs()[0].step_fraction - 0.8).abs() < 1e-6
+            }),
+            "{:?}",
+            s.tabs()[0]
+        );
+        assert!(tick_until(&mut s, |s| s.tabs()[0].state == JobState::Done));
+        assert!((s.tabs()[0].step_fraction - 1.0).abs() < 1e-6);
+        assert!(s.workers.is_empty());
+        assert!(!s.tabs()[0].project_dir.join("batch/worker.pid").exists());
+    }
+
+    #[test]
+    fn cancel_does_not_wait_for_the_kill() {
+        let scratch = Scratch::new("quick-cancel");
+        let mut s = supervisor(&scratch, 3);
+        let ids = s.add(links(1), "ph", Gender::Female, true);
+        s.tick();
+        assert_eq!(running(&s), 1);
+        let began = Instant::now();
+        s.cancel(&ids[0]);
+        assert!(began.elapsed() < Duration::from_millis(200));
+        assert_eq!(s.tabs()[0].state, JobState::Cancelled);
+        let began = Instant::now();
+        drop(s);
+        assert!(began.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn retry_with_source_downloads_and_requeues() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+                );
+            }
+        });
+        let scratch = Scratch::new("retry");
+        let mut s = supervisor(&scratch, 3);
+        let ids = s.add(links(1), "ph", Gender::Female, false);
+        let html = format!(r#"{{"browser_native_hd_url":"http://127.0.0.1:{port}/v.mp4"}}"#);
+        // Only a tab that asked for the page source takes it.
+        assert!(s.retry_with_source(&ids[0], &html).is_err());
+        s.tabs[0].state = JobState::NeedsSource;
+        assert!(s.retry_with_source(&ids[0], "no links here").is_err());
+        s.retry_with_source(&ids[0], &html).unwrap();
+        assert!(tick_until(&mut s, |s| {
+            s.tabs()[0].source == Source::Url(format!("http://127.0.0.1:{port}/v.mp4"))
+        }));
+        let source = s.tabs()[0].project_dir.join("batch/source.mp4");
+        assert_eq!(std::fs::read(source).unwrap(), b"abc");
+        // Requeued, and the sleeper took it.
+        assert!(tick_until(&mut s, |s| running(s) == 1));
+    }
+
+    #[test]
+    fn unreadable_batch_json_is_kept_aside() {
+        let scratch = Scratch::new("bad");
+        let config = scratch.0.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join(FILE), b"{ not json").unwrap();
+        let s = supervisor(&scratch, 3);
+        assert!(s.tabs().is_empty());
+        assert_eq!(
+            std::fs::read(config.join("batch.json.bad")).unwrap(),
+            b"{ not json"
+        );
     }
 
     #[test]

@@ -29,6 +29,17 @@ pub const EXIT_NEEDS_SOURCE: i32 = 2;
 /// have none.
 const GEMINI_KEY_VARIABLE: &str = "GEMINI_API_KEY";
 
+/// Set by the window's supervisor when it spawns a worker with a piped
+/// standard input it keeps open. The worker then treats the end of that
+/// input as the window being gone (it crashed or was killed, where no
+/// `Drop` runs) and cancels itself, so a restarted window does not run the
+/// job a second time beside it. Run by hand, the worker leaves its
+/// standard input alone and never reads it.
+pub const PARENT_PIPE_VARIABLE: &str = "CONCAT_BATCH_PARENT_PIPE";
+
+/// How long a worker told its parent is gone has to stop before it exits.
+const PARENT_GONE_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// The file beside `job.json` that the job's final state is written to,
 /// for the supervisor: an exit code cannot carry a reason.
 pub const RESULT_FILE: &str = "result.json";
@@ -47,6 +58,9 @@ pub fn run(job: &Path) -> Result<i32, String> {
     crate::load_speech_keys(&dirs);
     let state = match environment(&spec, &dirs) {
         Ok(mut env) => {
+            if std::env::var_os(PARENT_PIPE_VARIABLE).is_some() {
+                watch_parent(Arc::clone(&env.cancel));
+            }
             let stdout = std::io::stdout();
             pipeline::run(&spec, &mut env, &mut |progress| {
                 let mut out = stdout.lock();
@@ -61,6 +75,25 @@ pub fn run(job: &Path) -> Result<i32, String> {
         let _ = std::fs::write(spec.project_dir.join("batch").join(RESULT_FILE), text);
     }
     Ok(exit_code(&state))
+}
+
+/// Cancels the job when standard input reaches its end: the supervisor
+/// holds the other end of the pipe open for as long as it lives. The
+/// pipeline then stops between its steps (and kills yt-dlp and the like);
+/// should it not stop in time, the process exits anyway.
+fn watch_parent(cancel: Arc<AtomicBool>) {
+    let spawned = std::thread::Builder::new()
+        .name("batch-parent".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            log::warn!("batch: the window is gone; cancelling the job");
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(PARENT_GONE_GRACE);
+            std::process::exit(EXIT_FAILED);
+        });
+    if let Err(e) = spawned {
+        log::warn!("batch: could not watch the window: {e}");
+    }
 }
 
 /// What the process exits with for `state`.
