@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
-//! Batch localize: language profiles and job files.
+//! Batch localize: language profiles, job files, Gemini's analysis and
+//! script, and the prompts behind them.
 
+pub mod analysis;
 pub mod download;
 pub mod gemini;
 pub mod job;
 pub mod lang;
+pub mod prompts;
+pub mod script;
