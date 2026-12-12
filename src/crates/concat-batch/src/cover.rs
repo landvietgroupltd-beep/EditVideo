@@ -61,8 +61,9 @@ pub struct MovingCover {
     /// The whole span, the first piece's colours and words, and a box the
     /// size of the largest piece, centred on the first piece.
     pub cover: Cover,
-    /// One key per piece, in time order. A caption that never moved has
-    /// one key, and its clip gets no keys at all.
+    /// In time order: each piece's start, and before every piece after the
+    /// first a key holding the last piece's place until just before it. A
+    /// caption that never moved has one key, and its clip gets no keys.
     pub keys: Vec<CoverKey>,
 }
 
@@ -80,6 +81,10 @@ const RADIUS: f64 = 0.2;
 /// Pieces of one caption whose times are this close, in seconds (two
 /// frames at 30 fps), are one moving caption.
 const TOUCH: f64 = 0.07;
+/// How long before the next piece's start a moving cover holds the last
+/// piece's place, in seconds: a frame at 60 fps, under one at 30, so the
+/// box jumps with the words instead of sliding off them.
+const HOLD: f64 = 1.0 / 60.0;
 
 /// The grown box as frame fractions: centre x, centre y, width, height.
 fn grown(box_permille: [u16; 4]) -> (f64, f64, f64, f64) {
@@ -108,7 +113,14 @@ fn style(cover: &Cover, frame_w: u32, frame_h: u32) -> TextStyle {
         font_size: FONT_START * h,
         ..TextStyle::default()
     };
-    while style.font_size * FONT_STEP >= FONT_MIN && !fits(&style, frame_w, frame_h) {
+    while !fits(&style, frame_w, frame_h) {
+        if style.font_size * FONT_STEP < FONT_MIN {
+            log::warn!(
+                "cover words do not fit their box even at the smallest size ({} chars)",
+                cover.text.chars().count()
+            );
+            break;
+        }
         style.font_size *= FONT_STEP;
     }
     style
@@ -153,8 +165,12 @@ fn fits(style: &TextStyle, frame_w: u32, frame_h: u32) -> bool {
         max_height: style.max_height,
         runs: Vec::new(),
     };
-    let Ok(painted) = concat_text::render_frame(fonts(), &title, frame_w, frame_h) else {
-        return true;
+    let painted = match concat_text::render_frame(fonts(), &title, frame_w, frame_h) {
+        Ok(painted) => painted,
+        Err(error) => {
+            log::warn!("cannot measure a cover's words, keeping this size: {error}");
+            return true;
+        }
     };
     let room_w = (style.max_width * f64::from(frame_w)).ceil() + 1.0;
     let room_h = (style.max_height * f64::from(frame_h)).ceil() + 1.0;
@@ -205,7 +221,7 @@ impl MovingCover {
     /// The commands that place this cover: the title clip, sized for the
     /// largest piece, and a closure that turns the clip's new id into its
     /// placement at the first piece and, when it moves, a key on
-    /// `offset_x` and `offset_y` at each piece's start.
+    /// `offset_x` and `offset_y` for each of [`MovingCover::keys`].
     pub fn commands(
         &self,
         frame_w: u32,
@@ -257,9 +273,12 @@ impl MovingCover {
 }
 
 /// Joins the pieces of each moving caption: covers with the same
-/// `text_original` whose times touch or overlap (within two frames) become
-/// one [`MovingCover`] with a key at each piece's start. A caption in one
-/// piece is a `MovingCover` with one key. In order of start.
+/// `text_original` whose times touch (one starts within two frames of the
+/// last one's end) become one [`MovingCover`], with a key at each piece's
+/// start and one holding each piece's place until just before the next
+/// starts. Copies of a caption shown at the same time in two places do not
+/// touch and stay apart. A caption in one piece is a `MovingCover` with
+/// one key. In order of start.
 pub fn merge_moving(mut covers: Vec<Cover>) -> Vec<MovingCover> {
     covers.sort_by(|a, b| a.start.total_cmp(&b.start));
     let mut out: Vec<MovingCover> = Vec::new();
@@ -272,11 +291,22 @@ pub fn merge_moving(mut covers: Vec<Cover>) -> Vec<MovingCover> {
         };
         let joined = out.iter_mut().rev().find(|moving| {
             moving.cover.text_original == cover.text_original
-                && cover.start <= moving.cover.end + TOUCH
+                && (cover.start - moving.cover.end).abs() <= TOUCH
         });
         match joined {
             Some(moving) => {
                 moving.cover.end = moving.cover.end.max(cover.end);
+                // The last piece's place held until just before this one
+                // starts, so the box jumps with the words rather than
+                // sliding off them.
+                if let Some(&held) = moving.keys.last()
+                    && cover.start - HOLD > held.time
+                {
+                    moving.keys.push(CoverKey {
+                        time: cover.start - HOLD,
+                        ..held
+                    });
+                }
                 moving.keys.push(key);
                 // The box takes the largest piece's size, about the first
                 // piece's centre, so the words fit wherever it goes.
@@ -387,10 +417,17 @@ mod tests {
         assert_eq!(moving.len(), 1, "{moving:?}");
         let one = &moving[0];
         assert_eq!((one.cover.start, one.cover.end), (1.0, 3.0));
-        assert_eq!(one.keys.len(), 2);
+        // The first piece's start, its hold just before the jump, and the
+        // second piece's start.
+        assert_eq!(one.keys.len(), 3, "{:?}", one.keys);
+        let (a, b) = ((0.2 - 0.5, 0.15 - 0.5), (0.6 - 0.5, 0.55 - 0.5));
         assert_eq!(one.keys[0].time, 1.0);
-        assert!((one.keys[0].offset_x - (0.2 - 0.5)).abs() < 1e-9);
-        assert!((one.keys[1].offset_y - (0.55 - 0.5)).abs() < 1e-9);
+        assert!((one.keys[1].time - (2.0 - HOLD)).abs() < 1e-12);
+        assert_eq!(one.keys[2].time, 2.0);
+        for (key, (x, y)) in one.keys.iter().zip([a, a, b]) {
+            assert!((key.offset_x - x).abs() < 1e-9, "{key:?}");
+            assert!((key.offset_y - y).abs() < 1e-9, "{key:?}");
+        }
 
         let (_, place) = one.commands(1080, 1920);
         let placed = place("c3".to_owned());
@@ -407,9 +444,58 @@ mod tests {
                 other => panic!("not a key: {other:?}"),
             })
             .collect();
-        assert_eq!(keys.len(), 4);
+        assert_eq!(keys.len(), 6);
         assert!(keys.contains(&(KeyProperty::OffsetX, 0.0, one.keys[0].offset_x)));
-        assert!(keys.contains(&(KeyProperty::OffsetY, 0.5, one.keys[1].offset_y)));
+        assert!(keys.contains(&(KeyProperty::OffsetY, 0.5, one.keys[2].offset_y)));
+    }
+
+    /// The keyed value at timeline second `t`, straight between keys as
+    /// `KeyEase::LINEAR` plays it.
+    fn sample(keys: &[CoverKey], t: f64) -> (f64, f64) {
+        let after = keys.iter().position(|key| key.time > t);
+        match after {
+            None => {
+                let last = keys[keys.len() - 1];
+                (last.offset_x, last.offset_y)
+            }
+            Some(0) => (keys[0].offset_x, keys[0].offset_y),
+            Some(i) => {
+                let (from, to) = (keys[i - 1], keys[i]);
+                let k = (t - from.time) / (to.time - from.time);
+                (
+                    from.offset_x + (to.offset_x - from.offset_x) * k,
+                    from.offset_y + (to.offset_y - from.offset_y) * k,
+                )
+            }
+        }
+    }
+
+    #[test]
+    fn moving_cover_holds_still_over_each_piece() {
+        let moving = merge_moving(vec![
+            cover("Order", 1.0, 2.0, [100, 100, 200, 100]),
+            cover("Order", 2.0, 3.0, [500, 500, 200, 100]),
+        ]);
+        let keys = &moving[0].keys;
+        let a = (0.2 - 0.5, 0.15 - 0.5);
+        let b = (0.6 - 0.5, 0.55 - 0.5);
+        for (t, want) in [(1.0, a), (1.5, a), (1.95, a), (2.0, b), (2.5, b)] {
+            let (x, y) = sample(keys, t);
+            assert!(
+                (x - want.0).abs() < 1e-9 && (y - want.1).abs() < 1e-9,
+                "at {t}: {x},{y}"
+            );
+        }
+    }
+
+    #[test]
+    fn simultaneous_copies_stay_apart() {
+        let moving = merge_moving(vec![
+            cover("Order", 1.0, 3.0, [100, 100, 200, 100]),
+            cover("Order", 1.0, 3.0, [100, 800, 200, 100]),
+        ]);
+        assert_eq!(moving.len(), 2, "{moving:?}");
+        assert!(moving.iter().all(|m| m.keys.len() == 1));
     }
 
     #[test]
