@@ -268,9 +268,75 @@ fn alive(_pid: u32) -> bool {
     false
 }
 
+/// When process `pid` started, as text that is the same for as long as that
+/// process lives and differs for a process that later gets the same id:
+/// Windows' creation time, Linux's start tick, elsewhere `ps`'s start
+/// time. `None` when it cannot be read, in which case nobody should act on
+/// the id alone.
+#[cfg(windows)]
+pub fn process_start(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: a handle opened here, read once and closed once; a null one
+    // is never used, and the four FILETIMEs are ours to write.
+    let read = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let read = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user);
+        CloseHandle(process);
+        read
+    };
+    (read != 0).then(|| {
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        ticks.to_string()
+    })
+}
+
+/// See the Windows version.
+#[cfg(unix)]
+pub fn process_start(pid: u32) -> Option<String> {
+    // Linux: field 22 of /proc/<pid>/stat, counted after the `)` that ends
+    // the command name (which may itself hold spaces and parentheses).
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        let after = &stat[stat.rfind(')')? + 1..];
+        return after.split_whitespace().nth(19).map(str::to_owned);
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// See the Windows version.
+#[cfg(not(any(unix, windows)))]
+pub fn process_start(_pid: u32) -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_start_is_stable_and_missing_for_no_process() {
+        let me = std::process::id();
+        let first = process_start(me).expect("own start time");
+        assert_eq!(process_start(me), Some(first));
+        assert_eq!(process_start(u32::MAX - 1), None);
+    }
 
     #[test]
     fn a_mark_left_by_a_running_process_is_not_a_death() {

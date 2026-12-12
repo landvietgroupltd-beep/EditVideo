@@ -484,7 +484,11 @@ impl Supervisor {
             .map_err(|e| format!("could not start the worker: {e}"))?;
         self.serial += 1;
         let serial = self.serial;
-        if let Err(e) = std::fs::write(&pid_file, child.id().to_string()) {
+        // The id and when the process started: an id alone can come back as
+        // another program's once this one has ended.
+        let started = concat_host::jobs::process_start(child.id());
+        let record = format!("{} {}", child.id(), started.unwrap_or_default());
+        if let Err(e) = std::fs::write(&pid_file, record) {
             log::warn!("batch: could not write {}: {e}", pid_file.display());
         }
         let stdin = child.stdin.take();
@@ -600,57 +604,39 @@ const PID_FILE: &str = "worker.pid";
 
 /// A worker an earlier window left behind (it crashed, so nothing killed
 /// its workers) must not run beside the one about to start. If `pid_file`
-/// names a live process that is this program, it is ended.
+/// names a process that is still running and started when the file says,
+/// it is ended.
 fn kill_stale_worker(pid_file: &Path) {
-    let Some(pid) = std::fs::read_to_string(pid_file)
-        .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok())
-    else {
-        return;
-    };
-    let ours = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-    let running = process_name(pid).map(|n| n.to_lowercase());
-    if let (Some(ours), Some(running)) = (ours, running)
-        && (running == ours || ours.starts_with(&running))
-    {
+    let text = std::fs::read_to_string(pid_file).unwrap_or_default();
+    if let Some(pid) = stale_worker(&text, std::process::id(), &concat_host::jobs::process_start) {
         log::warn!("batch: ending worker {pid} left by an earlier run");
         kill_pid(pid);
     }
     let _ = std::fs::remove_file(pid_file);
 }
 
-/// The executable name of process `pid`, when it is running.
-fn process_name(pid: u32) -> Option<String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let out = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        // `"PAO.exe","1234","Console",...`, or an information line.
-        let text = String::from_utf8_lossy(&out.stdout);
-        let first = text.lines().next()?.trim();
-        let name = first.strip_prefix('"')?.split('"').next()?;
-        let id = first.split("\",\"").nth(1)?.trim_matches('"');
-        (id == pid.to_string()).then(|| name.to_owned())
+/// The process id `record` (`<pid> <start>`, as `spawn` writes it) names, if
+/// it is safe to end: never this process, and only when `start_of` reports
+/// the very start time written down. An id whose start time cannot be read
+/// on either side is left alone.
+fn stale_worker(
+    record: &str,
+    own_pid: u32,
+    start_of: &dyn Fn(u32) -> Option<String>,
+) -> Option<u32> {
+    let mut parts = record.split_whitespace();
+    let pid: u32 = parts.next()?.parse().ok()?;
+    let written = parts.next()?;
+    if pid == own_pid {
+        return None;
     }
-    #[cfg(unix)]
-    {
-        let out = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "comm="])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let name = text.trim().rsplit('/').next()?.to_owned();
-        (!name.is_empty()).then_some(name)
+    match start_of(pid) {
+        Some(now) if now == written => Some(pid),
+        Some(_) => None,
+        None => {
+            log::warn!("batch: cannot tell whether process {pid} is the old worker; leaving it");
+            None
+        }
     }
 }
 
@@ -1062,6 +1048,37 @@ mod tests {
         assert_eq!(std::fs::read(source).unwrap(), b"abc");
         // Requeued, and the sleeper took it.
         assert!(tick_until(&mut s, |s| running(s) == 1));
+    }
+
+    #[test]
+    fn a_stale_pid_is_only_killed_when_id_and_start_match() {
+        let start = |pid: u32| (pid == 40).then(|| "T1".to_owned());
+        assert_eq!(stale_worker("40 T1", 7, &start), Some(40));
+        // The id came back as another process.
+        assert_eq!(stale_worker("40 T0", 7, &start), None);
+        // Gone, or unreadable.
+        assert_eq!(stale_worker("41 T1", 7, &start), None);
+        // Written by a version that kept no start time, or garbage.
+        assert_eq!(stale_worker("40", 7, &start), None);
+        assert_eq!(stale_worker("40 ", 7, &start), None);
+        assert_eq!(stale_worker("", 7, &start), None);
+        assert_eq!(stale_worker("x y", 7, &start), None);
+        // Never this process, even when the start time matches.
+        assert_eq!(stale_worker("7 T1", 7, &|_| Some("T1".to_owned())), None);
+    }
+
+    #[test]
+    fn a_pid_file_naming_this_process_is_not_acted_on() {
+        let scratch = Scratch::new("selfpid");
+        let file = scratch.0.join("worker.pid");
+        let me = std::process::id();
+        let start = concat_host::jobs::process_start(me).unwrap_or_default();
+        for text in [format!("{me} {start}"), format!("{me} not-the-start")] {
+            std::fs::write(&file, text).unwrap();
+            kill_stale_worker(&file);
+            // Still here to say so, and the stale file is cleared.
+            assert!(!file.exists());
+        }
     }
 
     #[test]
