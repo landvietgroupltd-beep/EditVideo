@@ -93,6 +93,11 @@ impl Studio {
                     crate::panes::settings::SettingsMsg::ServerApply { stop_jobs: true },
                 ));
             }
+            Some(Confirm::CloseBatchTab { id, .. }) => {
+                self.handle(crate::panes::Msg::Batch(
+                    crate::panes::batch::BatchMsg::CloseConfirmed(id),
+                ));
+            }
             Some(Confirm::QuitWithoutSaving { .. }) => {
                 crate::closing("by Quit without saving");
                 log::warn!(
@@ -154,6 +159,13 @@ impl Studio {
                 cancel: t("settings.restartLater").into(),
                 calm: true,
                 glyph: crate::ui::Glyph::Reset,
+            },
+            Confirm::CloseBatchTab { title, .. } => crate::ui::ConfirmData {
+                open: true,
+                title: t("batch.closeRunningTitle").into(),
+                message: tf("batch.closeRunningMessage", &[title]).into(),
+                action: t("batch.closeAndStop").into(),
+                ..Default::default()
             },
             Confirm::StopServerJobs { jobs } => crate::ui::ConfirmData {
                 open: true,

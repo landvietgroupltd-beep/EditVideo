@@ -1,0 +1,722 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+//! The batch tabs: the strip of video jobs under the title bar, the
+//! "Add videos" dialog, and the panel that stands in for the editor while
+//! the chosen tab is still being made.
+//!
+//! The pane owns the process's one [`Supervisor`]. PAO has one window per
+//! process (the `Shell` is installed once, in `main`), so the studio is the
+//! owner that lives as long as the process does. Two PAO processes would
+//! both read `batch.json` and start the same jobs, so the supervisor is
+//! made only by the process that holds `<config>/batch/concat.lock`; any
+//! other keeps asking, and takes the queue over once the first has gone
+//! (a restart for a setting starts the new process while the old exits).
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use concat_batch::job::{Gender, JobState, Source, Step};
+use concat_batch::lang::LanguageProfile;
+use concat_host::lock::ProjectLock;
+use slint::SharedString;
+
+use crate::batch::{Supervisor, Tab};
+use crate::i18n::{t, tf};
+use crate::platform;
+use crate::studio::{Models, Studio, sync};
+use crate::ui::{App, BatchDialogData, BatchPanelData, BatchTabData};
+
+/// How often a process without the queue asks for it again.
+const RETRY_LOCK: Duration = Duration::from_secs(3);
+
+/// The steps in the order the panel lists them.
+pub const STEPS: [Step; 9] = [
+    Step::Download,
+    Step::Analyze,
+    Step::Script,
+    Step::Isolate,
+    Step::Voice,
+    Step::Build,
+    Step::Verify,
+    Step::Export,
+    Step::Caption,
+];
+
+/// A tab's state as the window draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// Added, not started.
+    Idle = 0,
+    /// Started, waiting for a worker.
+    Waiting = 1,
+    Running = 2,
+    NeedsSource = 3,
+    Failed = 4,
+    Cancelled = 5,
+    NeedsReview = 6,
+    Done = 7,
+}
+
+/// Everything that can happen to the batch tabs.
+#[derive(Debug)]
+pub enum BatchMsg {
+    OpenDialog,
+    CloseDialog,
+    LinksEdited(String),
+    ChooseFiles,
+    /// Files picked or dropped on the dialog; only MP4s are kept.
+    FilesAdded(Vec<PathBuf>),
+    RemoveFile(usize),
+    LanguageChanged(i32),
+    GenderChanged(i32),
+    /// Add the dialog's videos as tabs, started or not.
+    Add {
+        start: bool,
+    },
+    /// A tab pressed: the selected one again puts the editor back.
+    Select(String),
+    /// The × on a tab; a running one asks first.
+    Close(String),
+    /// The close, confirmed.
+    CloseConfirmed(String),
+    Cancel(String),
+    Start(String),
+    TabLanguage(String, i32),
+    TabGender(String, i32),
+    /// The page source pasted for a tab whose link failed.
+    SourceEdited(String, String),
+    UseSource(String),
+    OpenFolder(String),
+}
+
+/// The dialog's fields.
+#[derive(Default)]
+pub struct AddDialog {
+    pub open: bool,
+    links: String,
+    files: Vec<PathBuf>,
+    language: usize,
+    gender: Option<Gender>,
+    error: String,
+}
+
+/// The batch tabs' state.
+#[derive(Default)]
+pub struct BatchPane {
+    supervisor: Option<Supervisor>,
+    _lock: Option<ProjectLock>,
+    /// When the queue was last asked for, while another PAO has it.
+    asked: Option<Instant>,
+    /// Another PAO holds the queue.
+    elsewhere: bool,
+    languages: Vec<LanguageProfile>,
+    languages_error: String,
+    pub dialog: AddDialog,
+    selected: Option<String>,
+    /// Page sources pasted, by tab.
+    sources: std::collections::HashMap<String, String>,
+}
+
+/// What a tick changed, and so what has to be redrawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Redraw {
+    Nothing,
+    Batch,
+    All,
+}
+
+impl BatchPane {
+    /// Applies one message.
+    pub fn update(&mut self, msg: BatchMsg, studio: &mut Studio) {
+        match msg {
+            BatchMsg::OpenDialog => {
+                self.ensure(studio);
+                self.dialog.open = true;
+                self.dialog.error.clear();
+            }
+            BatchMsg::CloseDialog => self.dialog = AddDialog::default(),
+            BatchMsg::LinksEdited(text) => self.dialog.links = text,
+            BatchMsg::ChooseFiles => {
+                let filter = Some((t("batch.videoFiles"), &["mp4", "MP4"][..]));
+                crate::host::pick_files_then(
+                    t("batch.chooseFiles"),
+                    filter,
+                    |studio, _, _, paths| {
+                        studio.handle(crate::panes::Msg::Batch(BatchMsg::FilesAdded(paths)));
+                    },
+                );
+            }
+            BatchMsg::FilesAdded(paths) => {
+                for path in mp4s(paths) {
+                    if !self.dialog.files.contains(&path) {
+                        self.dialog.files.push(path);
+                    }
+                }
+            }
+            BatchMsg::RemoveFile(index) => {
+                if index < self.dialog.files.len() {
+                    self.dialog.files.remove(index);
+                }
+            }
+            BatchMsg::LanguageChanged(index) => {
+                if index >= 0 && (index as usize) < self.languages.len() {
+                    self.dialog.language = index as usize;
+                }
+            }
+            BatchMsg::GenderChanged(index) => self.dialog.gender = Some(gender_of(index)),
+            BatchMsg::Add { start } => self.add(start, studio),
+            BatchMsg::Select(id) => self.select(id, studio),
+            BatchMsg::Close(id) => {
+                let running = self.tab(&id).is_some_and(|tab| {
+                    matches!(tab.state, JobState::Running(_))
+                        || (tab.started && tab.state == JobState::Queued)
+                });
+                if running {
+                    let title = self
+                        .tab(&id)
+                        .map(|tab| tab.title.clone())
+                        .unwrap_or_default();
+                    studio.confirm = Some(crate::studio::Confirm::CloseBatchTab { id, title });
+                } else {
+                    self.close(&id);
+                }
+            }
+            BatchMsg::CloseConfirmed(id) => self.close(&id),
+            BatchMsg::Cancel(id) => {
+                if let Some(supervisor) = &mut self.supervisor {
+                    supervisor.cancel(&id);
+                }
+            }
+            BatchMsg::Start(id) => {
+                if let Some(supervisor) = &mut self.supervisor {
+                    supervisor.start(&id);
+                }
+            }
+            BatchMsg::TabLanguage(id, index) => {
+                let gender = self.tab(&id).map(|tab| tab.gender);
+                if let (Some(profile), Some(gender)) =
+                    (self.languages.get(index.max(0) as usize), gender)
+                    && let Some(supervisor) = &mut self.supervisor
+                {
+                    supervisor.set_options(&id, &profile.id, gender);
+                }
+            }
+            BatchMsg::TabGender(id, index) => {
+                let language = self.tab(&id).map(|tab| tab.language.clone());
+                if let (Some(language), Some(supervisor)) = (language, &mut self.supervisor) {
+                    supervisor.set_options(&id, &language, gender_of(index));
+                }
+            }
+            BatchMsg::SourceEdited(id, text) => {
+                self.sources.insert(id, text);
+            }
+            BatchMsg::UseSource(id) => {
+                let html = self.sources.get(&id).cloned().unwrap_or_default();
+                let Some(supervisor) = &mut self.supervisor else {
+                    return;
+                };
+                match supervisor.retry_with_source(&id, &html) {
+                    Ok(()) => {
+                        self.sources.remove(&id);
+                    }
+                    Err(error) => {
+                        log::warn!("batch: tab {id}: the page source was not used: {error}");
+                        studio.notify(&tf("batch.sourceRefused", &[&error]), true);
+                    }
+                }
+            }
+            BatchMsg::OpenFolder(id) => {
+                let Some(tab) = self.tab(&id) else {
+                    return;
+                };
+                let target = export_path(&tab.project_dir)
+                    .unwrap_or_else(|| tab.project_dir.to_string_lossy().into_owned());
+                if let Err(error) = platform::reveal(&target) {
+                    studio.notify(&tf("batch.couldNotOpenFolder", &[&error]), true);
+                }
+            }
+        }
+    }
+
+    /// One turn of the timer: the supervisor's tick, and the project of a
+    /// tab that finished while it was the one shown opened in the editor.
+    pub fn tick(&mut self, studio: &mut Studio) -> Redraw {
+        let fresh = self.ensure(studio);
+        let Some(supervisor) = &mut self.supervisor else {
+            return if fresh {
+                Redraw::Batch
+            } else {
+                Redraw::Nothing
+            };
+        };
+        let changes = supervisor.tick();
+        if changes.is_empty() {
+            return if fresh {
+                Redraw::Batch
+            } else {
+                Redraw::Nothing
+            };
+        }
+        let finished = self.selected.as_ref().is_some_and(|id| {
+            changes.iter().any(|c| &c.id == id) && self.tab(id).is_some_and(finished)
+        });
+        if finished && let Some(id) = self.selected.clone() {
+            self.open(&id, studio);
+            return Redraw::All;
+        }
+        Redraw::Batch
+    }
+
+    /// Makes the supervisor, when this process can hold the queue. True
+    /// when it was made just now.
+    fn ensure(&mut self, studio: &mut Studio) -> bool {
+        if self.supervisor.is_some() || self.asked.is_some_and(|asked| asked.elapsed() < RETRY_LOCK)
+        {
+            return false;
+        }
+        self.asked = Some(Instant::now());
+        let dirs = &studio.host.dirs;
+        let folder = dirs.config.join("batch");
+        let _ = std::fs::create_dir_all(&folder);
+        match ProjectLock::acquire(&folder, "window") {
+            Ok(lock) => {
+                self._lock = Some(lock);
+                self.elsewhere = false;
+            }
+            Err(error) => {
+                if !self.elsewhere {
+                    log::info!("batch: the queue is held by another PAO ({error}); asking again");
+                }
+                self.elsewhere = true;
+                return false;
+            }
+        }
+        match concat_batch::lang::load(&dirs.config) {
+            Ok(languages) => self.languages = languages,
+            Err(error) => {
+                log::warn!("batch: the language profiles did not read: {error}");
+                self.languages_error = error;
+            }
+        }
+        let supervisor = Supervisor::load(dirs);
+        log::info!("batch: {} tab(s) loaded", supervisor.tabs().len());
+        self.supervisor = Some(supervisor);
+        true
+    }
+
+    fn tabs(&self) -> &[Tab] {
+        self.supervisor
+            .as_ref()
+            .map(|s| s.tabs())
+            .unwrap_or_default()
+    }
+
+    fn tab(&self, id: &str) -> Option<&Tab> {
+        self.tabs().iter().find(|tab| tab.id == id)
+    }
+
+    fn add(&mut self, start: bool, studio: &mut Studio) {
+        let (links, bad) = parse_links(&self.dialog.links);
+        if let Some(line) = bad.first() {
+            self.dialog.error = tf("batch.notALink", &[line]);
+            return;
+        }
+        let mut sources: Vec<Source> = links.into_iter().map(Source::Url).collect();
+        sources.extend(self.dialog.files.iter().cloned().map(Source::File));
+        if sources.is_empty() {
+            self.dialog.error = t("batch.nothingToAdd");
+            return;
+        }
+        let Some(profile) = self.languages.get(self.dialog.language) else {
+            self.dialog.error = t("batch.noLanguages");
+            return;
+        };
+        let language = profile.id.clone();
+        let gender = self.dialog.gender.unwrap_or(Gender::Female);
+        let Some(supervisor) = &mut self.supervisor else {
+            self.dialog.error = t("batch.heldElsewhere");
+            return;
+        };
+        let count = sources.len();
+        let ids = supervisor.add(sources, &language, gender, start);
+        log::info!("batch: {count} video(s) added, started: {start}");
+        self.dialog = AddDialog::default();
+        if start && let Some(first) = ids.into_iter().next() {
+            self.select(first, studio);
+        }
+    }
+
+    fn select(&mut self, id: String, studio: &mut Studio) {
+        if self.selected.as_deref() == Some(id.as_str()) {
+            self.selected = None;
+            return;
+        }
+        let Some(tab) = self.tab(&id) else {
+            return;
+        };
+        let done = finished(tab);
+        self.selected = Some(id.clone());
+        if done {
+            self.open(&id, studio);
+        }
+    }
+
+    /// Opens a finished tab's project in the editor, as Recents does.
+    fn open(&mut self, id: &str, studio: &mut Studio) {
+        let Some(path) = self
+            .tab(id)
+            .map(|tab| tab.project_dir.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        if let Err(error) = studio.open_project_at(&path) {
+            studio.notify(&error, true);
+        }
+    }
+
+    fn close(&mut self, id: &str) {
+        if let Some(supervisor) = &mut self.supervisor {
+            supervisor.close(id);
+        }
+        self.sources.remove(id);
+        if self.selected.as_deref() == Some(id) {
+            self.selected = None;
+        }
+    }
+
+    /// Puts the tabs, the dialog and the panel on the window.
+    pub fn publish(&self, app: &App, models: &Models) {
+        sync(
+            &models.batch_languages,
+            self.languages
+                .iter()
+                .map(|p| SharedString::from(p.label.as_str()))
+                .collect(),
+        );
+        sync(
+            &models.batch_tabs,
+            self.tabs()
+                .iter()
+                .map(|tab| BatchTabData {
+                    id: tab.id.as_str().into(),
+                    title: tab.title.as_str().into(),
+                    state: shown(tab) as i32,
+                    step: step_of(&tab.state),
+                    fraction: tab.step_fraction,
+                    selected: self.selected.as_deref() == Some(tab.id.as_str()),
+                })
+                .collect(),
+        );
+        sync(
+            &models.batch_files,
+            self.dialog
+                .files
+                .iter()
+                .map(|path| {
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                        .into()
+                })
+                .collect(),
+        );
+        let note = if self.elsewhere {
+            t("batch.heldElsewhere")
+        } else {
+            self.languages_error.clone()
+        };
+        let dialog = BatchDialogData {
+            open: self.dialog.open,
+            links: self.dialog.links.as_str().into(),
+            language: self.dialog.language as i32,
+            gender: gender_index(self.dialog.gender.unwrap_or(Gender::Female)),
+            error: self.dialog.error.as_str().into(),
+            note: note.into(),
+            can_add: self.supervisor.is_some() && !self.languages.is_empty(),
+        };
+        if app.get_batch_dialog() != dialog {
+            app.set_batch_dialog(dialog);
+        }
+        let tab = self.selected.as_deref().and_then(|id| self.tab(id));
+        let review = match tab.map(|tab| &tab.state) {
+            Some(JobState::NeedsReview(items)) => items
+                .iter()
+                .map(|item| SharedString::from(item.as_str()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        sync(&models.batch_review, review);
+        let panel = tab.map(|tab| self.panel(tab)).unwrap_or_default();
+        if app.get_batch_panel() != panel {
+            app.set_batch_panel(panel);
+        }
+    }
+
+    fn panel(&self, tab: &Tab) -> BatchPanelData {
+        let state = shown(tab);
+        let done = matches!(state, Shown::Done | Shown::NeedsReview);
+        let (source, view) = match &tab.source {
+            Source::Url(url) => (url.clone(), view_source(url)),
+            Source::File(path) => (path.to_string_lossy().into_owned(), String::new()),
+        };
+        let pasted = self.sources.get(&tab.id).map_or(0, String::len);
+        BatchPanelData {
+            shown: !done,
+            strip: done,
+            id: tab.id.as_str().into(),
+            title: tab.title.as_str().into(),
+            source: source.into(),
+            view_source: view.into(),
+            state: state as i32,
+            step: match tab.state {
+                JobState::Running(_) | JobState::Done | JobState::NeedsReview(_) => {
+                    step_of(&tab.state)
+                }
+                // Where a stopped job got to: the first step whose file is
+                // not there yet.
+                _ => steps_done(&tab.project_dir),
+            },
+            fraction: tab.step_fraction,
+            message: match &tab.state {
+                JobState::Failed(message) => crate::messages::localize(message).into(),
+                _ => SharedString::default(),
+            },
+            language: self
+                .languages
+                .iter()
+                .position(|p| p.id == tab.language)
+                .map_or(-1, |i| i as i32),
+            gender: gender_index(tab.gender),
+            editable: tab.state == JobState::Queued,
+            pasted: if pasted == 0 {
+                SharedString::default()
+            } else {
+                tf("batch.sourcePasted", &[&format_size(pasted)]).into()
+            },
+            export_path: export_path(&tab.project_dir).unwrap_or_default().into(),
+            caption: tab.caption.clone().unwrap_or_default().into(),
+        }
+    }
+}
+
+/// [`BatchPane::tick`] on the studio's pane.
+pub fn tick(studio: &mut Studio) -> Redraw {
+    let mut pane = std::mem::take(&mut studio.batch);
+    let redraw = pane.tick(studio);
+    studio.batch = pane;
+    redraw
+}
+
+/// What the activity log says of a message: never what was typed.
+pub fn activity(msg: &BatchMsg) -> Option<(log::Level, String)> {
+    let line = match msg {
+        BatchMsg::LinksEdited(_) | BatchMsg::SourceEdited(..) => return None,
+        BatchMsg::FilesAdded(paths) => format!("batch: {} file(s) offered", paths.len()),
+        BatchMsg::Add { start } => format!("batch: add, start {start}"),
+        other => {
+            let text = format!("{other:?}");
+            format!("batch: {}", text.chars().take(80).collect::<String>())
+        }
+    };
+    Some((log::Level::Debug, line))
+}
+
+fn finished(tab: &Tab) -> bool {
+    matches!(tab.state, JobState::Done | JobState::NeedsReview(_))
+}
+
+/// How the window draws a tab's state.
+pub fn shown(tab: &Tab) -> Shown {
+    match &tab.state {
+        JobState::Queued if tab.started => Shown::Waiting,
+        JobState::Queued => Shown::Idle,
+        JobState::Running(_) => Shown::Running,
+        JobState::NeedsSource => Shown::NeedsSource,
+        JobState::Failed(_) => Shown::Failed,
+        JobState::Cancelled => Shown::Cancelled,
+        JobState::NeedsReview(_) => Shown::NeedsReview,
+        JobState::Done => Shown::Done,
+    }
+}
+
+/// The running step's place in [`STEPS`]; past the last when finished,
+/// -1 when nothing ran yet.
+pub fn step_of(state: &JobState) -> i32 {
+    match state {
+        JobState::Running(step) => STEPS
+            .iter()
+            .position(|s| s == step)
+            .map_or(-1, |i| i as i32),
+        JobState::Done | JobState::NeedsReview(_) => STEPS.len() as i32,
+        _ => -1,
+    }
+}
+
+fn gender_of(index: i32) -> Gender {
+    if index == 0 {
+        Gender::Male
+    } else {
+        Gender::Female
+    }
+}
+
+fn gender_index(gender: Gender) -> i32 {
+    match gender {
+        Gender::Male => 0,
+        Gender::Female => 1,
+    }
+}
+
+/// The links in the dialog's text, one a line, and the lines that are not
+/// links. A link written without its scheme gets `https://`; blank lines
+/// and repeats are skipped.
+pub fn parse_links(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut links: Vec<String> = Vec::new();
+    let mut bad = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lower = line.to_ascii_lowercase();
+        let link = if lower.starts_with("https://") || lower.starts_with("http://") {
+            line.to_owned()
+        } else if !line.contains(char::is_whitespace)
+            && !line.contains("://")
+            && line
+                .split('/')
+                .next()
+                .is_some_and(|host| host.contains('.'))
+        {
+            format!("https://{line}")
+        } else {
+            bad.push(line.to_owned());
+            continue;
+        };
+        if !links.contains(&link) {
+            links.push(link);
+        }
+    }
+    (links, bad)
+}
+
+/// The MP4 files among `paths`.
+pub fn mp4s(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("mp4"))
+        })
+        .collect()
+}
+
+/// The address that shows a page's source in a browser.
+pub fn view_source(url: &str) -> String {
+    format!("view-source:{url}")
+}
+
+/// How many steps of a job left their file: the place of the first that
+/// did not.
+pub fn steps_done(project_dir: &Path) -> i32 {
+    let folder = project_dir.join("batch");
+    STEPS
+        .iter()
+        .position(|step| !folder.join(step.file()).exists())
+        .unwrap_or(STEPS.len()) as i32
+}
+
+/// The exported video a job wrote, as its `export.done` names it.
+pub fn export_path(project_dir: &Path) -> Option<String> {
+    let marker = project_dir.join("batch").join(Step::Export.file());
+    let text = std::fs::read_to_string(marker).ok()?;
+    let path = text.trim();
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
+fn format_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_are_one_a_line() {
+        let text = "  https://www.facebook.com/reel/1 \n\nfb.watch/abc\nhttps://www.facebook.com/reel/1\nhello there\nHTTP://x.com/v";
+        let (links, bad) = parse_links(text);
+        assert_eq!(
+            links,
+            [
+                "https://www.facebook.com/reel/1",
+                "https://fb.watch/abc",
+                "HTTP://x.com/v"
+            ]
+        );
+        assert_eq!(bad, ["hello there"]);
+        assert_eq!(parse_links("ftp://a.b/c").1, ["ftp://a.b/c"]);
+    }
+
+    #[test]
+    fn only_mp4_files_are_kept() {
+        let dir = std::env::temp_dir().join(format!("pao-batch-pane-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.MP4");
+        let b = dir.join("b.mov");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let kept = mp4s(vec![a.clone(), b, dir.join("gone.mp4"), dir.clone()]);
+        assert_eq!(kept, [a]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tab(state: JobState, started: bool) -> Tab {
+        Tab {
+            id: "t".into(),
+            title: "t".into(),
+            source: Source::Url("https://fb.watch/x".into()),
+            language: "ph".into(),
+            gender: Gender::Female,
+            project_dir: "p".into(),
+            state,
+            step_fraction: 0.0,
+            caption: None,
+            started,
+        }
+    }
+
+    #[test]
+    fn states_and_steps_as_drawn() {
+        assert_eq!(shown(&tab(JobState::Queued, false)), Shown::Idle);
+        assert_eq!(shown(&tab(JobState::Queued, true)), Shown::Waiting);
+        assert_eq!(
+            shown(&tab(JobState::Failed("x".into()), true)),
+            Shown::Failed
+        );
+        assert_eq!(step_of(&JobState::Running(Step::Download)), 0);
+        assert_eq!(step_of(&JobState::Running(Step::Caption)), 8);
+        assert_eq!(step_of(&JobState::Done), 9);
+        assert_eq!(step_of(&JobState::Queued), -1);
+    }
+
+    #[test]
+    fn export_path_is_read_from_the_marker() {
+        let dir = std::env::temp_dir().join(format!("pao-batch-export-{}", std::process::id()));
+        assert_eq!(export_path(&dir), None);
+        assert_eq!(steps_done(&dir), 0);
+        std::fs::create_dir_all(dir.join("batch")).unwrap();
+        std::fs::write(dir.join("batch/source.mp4"), "").unwrap();
+        std::fs::write(dir.join("batch/script.json"), "").unwrap();
+        assert_eq!(steps_done(&dir), 1);
+        std::fs::write(dir.join("batch/export.done"), "C:/out/a-ph.mp4\n").unwrap();
+        assert_eq!(export_path(&dir).as_deref(), Some("C:/out/a-ph.mp4"));
+        assert_eq!(
+            view_source("https://fb.watch/x"),
+            "view-source:https://fb.watch/x"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

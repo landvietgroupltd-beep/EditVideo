@@ -756,6 +756,11 @@ impl Studio {
                 self.assistant = pane;
                 self.assistant_to_dock();
             }
+            crate::panes::Msg::Batch(msg) => {
+                let mut pane = std::mem::take(&mut self.batch);
+                pane.update(msg, self);
+                self.batch = pane;
+            }
         }
     }
 }

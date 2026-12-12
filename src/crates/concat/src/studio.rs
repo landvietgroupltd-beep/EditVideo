@@ -884,6 +884,12 @@ pub struct Models {
     /// The models its pickers offer, and a note beside each.
     pub assistant_models: Rc<VecModel<SharedString>>,
     pub assistant_model_notes: Rc<VecModel<SharedString>>,
+    /// The batch tabs, the add dialog's files, the language profiles'
+    /// names, and the times a finished tab asks to have checked.
+    pub batch_tabs: Rc<VecModel<BatchTabData>>,
+    pub batch_files: Rc<VecModel<SharedString>>,
+    pub batch_languages: Rc<VecModel<SharedString>>,
+    pub batch_review: Rc<VecModel<SharedString>>,
 }
 
 impl Models {
@@ -968,6 +974,10 @@ impl Models {
             assistant_items: Rc::new(VecModel::default()),
             assistant_models: Rc::new(VecModel::default()),
             assistant_model_notes: Rc::new(VecModel::default()),
+            batch_tabs: Rc::new(VecModel::default()),
+            batch_files: Rc::new(VecModel::default()),
+            batch_languages: Rc::new(VecModel::default()),
+            batch_review: Rc::new(VecModel::default()),
         }
     }
 }
@@ -1350,6 +1360,8 @@ pub struct Studio {
     pub speech: crate::panes::speech::SpeechPane,
     /// The Claude assistant: its conversation, and what runs for it.
     pub assistant: crate::panes::assistant::AssistantPane,
+    /// The batch tabs and the process's one supervisor.
+    pub batch: crate::panes::batch::BatchPane,
     /// The library's Audio page: the user's own sounds.
     pub sounds: crate::panes::sounds::SoundsPane,
     /// A file from the library lent the monitor and the speakers; see
@@ -2987,6 +2999,8 @@ pub enum Confirm {
     /// Applying a new address for the server, which restarts it and so
     /// stops the `jobs` scripts and apps have running.
     StopServerJobs { jobs: usize },
+    /// Closing a batch tab whose job is under way, which stops it.
+    CloseBatchTab { id: String, title: String },
 }
 
 /// One clip on the clipboard: the clip as it was when copied, the row of
@@ -3285,6 +3299,7 @@ impl Studio {
             export: Default::default(),
             settings: crate::panes::settings::SettingsPane::default(),
             relink: crate::panes::relink::RelinkPane::default(),
+            batch: Default::default(),
             unread_pending: None,
             confirm: None,
             transition_selected: None,

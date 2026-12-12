@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+import { I18n } from "../i18n.slint";
+import { Theme } from "../theme/theme.slint";
+import { Glyph, Icon } from "../icons.slint";
+import { Tip } from "../primitives/tooltip.slint";
+
+/// One video job, as its chip shows it.
+export struct BatchTabData {
+    id: string,
+    title: string,
+    /// 0 added, 1 waiting for a worker, 2 running, 3 needs the page
+    /// source, 4 failed, 5 cancelled, 6 needs a look, 7 done
+    state: int,
+    /// the running step, 0..8; 9 once finished; -1 before any
+    step: int,
+    /// how far through that step, 0..1
+    fraction: float,
+    selected: bool,
+}
+
+// The colours and words of a tab's state, shared by the chip and the panel.
+export global BatchLook {
+    public pure function dot(state: int) -> color {
+        return state == 2 ? Theme.accent
+            : (state == 3 || state == 6) ? Theme.warn
+            : state == 4 ? Theme.danger
+            : state == 7 ? Theme.green
+            : Theme.fg-dim;
+    }
+
+    public pure function label(state: int) -> string {
+        return state == 0 ? I18n.t("batch.stateIdle")
+            : state == 1 ? I18n.t("batch.stateWaiting")
+            : state == 2 ? I18n.t("batch.stateRunning")
+            : state == 3 ? I18n.t("batch.stateNeedsSource")
+            : state == 4 ? I18n.t("batch.stateFailed")
+            : state == 5 ? I18n.t("batch.stateCancelled")
+            : state == 6 ? I18n.t("batch.stateNeedsReview")
+            : I18n.t("batch.stateDone");
+    }
+}
+
+// A tab: its state's dot, its title, how far it has come, and its ×.
+component TabChip inherits Rectangle {
+    in property <BatchTabData> tab;
+
+    callback select();
+    callback close();
+
+    height: 26px;
+    width: row.preferred-width;
+    border-radius: self.height / 2;
+    background: root.tab.selected ? Theme.accent-soft
+        : touch.has-hover ? Theme.field-hover : Theme.field;
+    border-width: 1px;
+    border-color: root.tab.selected ? Theme.accent : Colors.transparent;
+
+    animate background, border-color { duration: 100ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.select(); }
+    }
+
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 4px;
+        spacing: 7px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: BatchLook.dot(root.tab.state);
+            }
+        }
+
+        Text {
+            text: root.tab.title;
+            max-width: 170px;
+            overflow: elide;
+            vertical-alignment: center;
+            color: root.tab.selected ? Theme.fg : Theme.fg-muted;
+            font-size: Theme.fs;
+        }
+
+        if root.tab.state == 2: Text {
+            text: (root.tab.step + 1) + "/9";
+            vertical-alignment: center;
+            color: Theme.fg-dim;
+            font-size: Theme.fs-sm;
+            font-family: Theme.font-technical;
+        }
+
+        close := Rectangle {
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 9px;
+            background: x-touch.has-hover ? Theme.field-active : Colors.transparent;
+
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                glyph: Glyph.close;
+                size: 10px;
+                weight: 2.2;
+                tint: x-touch.has-hover ? Theme.fg : Theme.fg-dim;
+            }
+
+            x-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.close(); }
+            }
+        }
+    }
+
+    Tip {
+        text: BatchLook.label(root.tab.state);
+        active: touch.has-hover && !x-touch.has-hover;
+    }
+}
+
+// The strip of video jobs under the title bar, and "+ Add videos".
+export component BatchTabBar inherits Rectangle {
+    in property <[BatchTabData]> tabs;
+
+    callback select(id: string);
+    callback close(id: string);
+    callback add();
+
+    height: 36px;
+    background: Theme.panel;
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+
+        Flickable {
+            horizontal-stretch: 1;
+            content-width: chips.preferred-width;
+            content-height: self.height;
+
+            chips := HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                padding-top: 5px;
+                padding-bottom: 5px;
+
+                for tab in root.tabs: TabChip {
+                    tab: tab;
+                    select => { root.select(tab.id); }
+                    close => { root.close(tab.id); }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            add-chip := Rectangle {
+                height: 26px;
+                width: add-row.preferred-width;
+                border-radius: self.height / 2;
+                background: add-touch.has-hover ? Theme.accent-hover : Theme.accent;
+
+                add-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.add(); }
+                }
+
+                add-row := HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 12px;
+                    spacing: 5px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            glyph: Glyph.plus;
+                            size: 12px;
+                            weight: 2.4;
+                            tint: Theme.on-accent;
+                        }
+                    }
+
+                    Text {
+                        text: I18n.t("batch.addVideos");
+                        vertical-alignment: center;
+                        color: Theme.on-accent;
+                        font-size: Theme.fs;
+                        font-weight: Theme.weight-title;
+                    }
+                }
+            }
+        }
+    }
+}

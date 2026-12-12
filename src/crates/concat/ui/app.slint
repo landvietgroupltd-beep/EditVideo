@@ -68,6 +68,9 @@ import {
     StartScreen,
 } from "start.slint";
 import { TitleBar } from "title-bar.slint";
+import { BatchTabBar, BatchTabData } from "batch/tab-bar.slint";
+import { BatchAddDialog, BatchDialogData } from "batch/add-dialog.slint";
+import { BatchDoneStrip, BatchPanelData, BatchTabPanel } from "batch/tab-panel.slint";
 import { PhoneEditor, PhoneSheets } from "phone/editor.slint";
 import {
     AppliedEntryData,
@@ -198,6 +201,9 @@ export {
     Sounds,
     VoiceCardData,
     NewVoiceData,
+    BatchTabData,
+    BatchDialogData,
+    BatchPanelData,
 }
 export component App inherits Window {
     title: "PAO";
@@ -251,7 +257,7 @@ export component App inherits Window {
     }
     property <bool> sheet-open: root.export.open || root.settings.open
         || root.project-sheet.open || root.captions.open || Speech.data.open
-        || root.start.composing || root.new-voice.open;
+        || root.start.composing || root.new-voice.open || root.batch-dialog.open;
     changed sheet-open => {
         if (!root.sheet-open) {
             keys.focus();
@@ -337,7 +343,7 @@ export component App inherits Window {
     /// then, and nothing that acts on what the sheet covers.
     property <bool> sheet-up: root.start.composing || root.export.open || root.settings.open
         || root.project-sheet.open || root.new-voice.open || root.relink.open
-        || root.confirm.open;
+        || root.confirm.open || root.batch-dialog.open;
     /// Which floating tool card is in front: "captions" or "speech". The
     /// one opened or grabbed last; Escape closes it first.
     property <string> front-tool: "captions";
@@ -663,6 +669,7 @@ export component App inherits Window {
             if (event.text == Key.Escape || event.text == Key.Back) {
                 if (root.confirm.open) { root.confirm-dismissed(); return accept; }
                 if (root.relink.open) { root.relink-dismiss(); return accept; }
+                if (root.batch-dialog.open) { root.batch-dialog-closed(); return accept; }
                 if (root.new-voice.open) {
                     if (!root.new-voice.saving) { root.new-voice-closed(); }
                     return accept;
@@ -782,7 +789,36 @@ export component App inherits Window {
                 export-clicked => { root.export-clicked(); }
             }
 
-            if root.on-start: StartScreen {
+            // The video jobs, under the strip; see batch/.
+            if !root.phone && !(Editor.preview-full && !root.on-start): BatchTabBar {
+                tabs: root.batch-tabs;
+                select(id) => { root.batch-select(id); }
+                close(id) => { root.batch-close(id); }
+                add => { root.batch-open-dialog(); }
+            }
+
+            // A finished tab's project is open: where its video went, its
+            // caption, what to check.
+            if !root.phone && root.batch-panel.strip && !Editor.preview-full: BatchDoneStrip {
+                data: root.batch-panel;
+                review: root.batch-review;
+                open-folder(id) => { root.batch-open-folder(id); }
+            }
+
+            // A tab still being made stands in for the editor while chosen.
+            if !root.phone && root.batch-panel.shown: BatchTabPanel {
+                vertical-stretch: 1;
+                data: root.batch-panel;
+                languages: root.batch-languages;
+                cancel(id) => { root.batch-cancel(id); }
+                start(id) => { root.batch-start(id); }
+                language-changed(id, index) => { root.batch-tab-language(id, index); }
+                gender-changed(id, index) => { root.batch-tab-gender(id, index); }
+                source-pasted(id, text) => { root.batch-source-pasted(id, text); }
+                use-source(id) => { root.batch-use-source(id); }
+            }
+
+            if root.on-start && !root.batch-panel.shown: StartScreen {
                 vertical-stretch: 1;
 
                 recents: root.recents;
@@ -811,7 +847,7 @@ export component App inherits Window {
             // nothing is passed to it: it is a box with four seats in it, and
             // the views inside those seats reach the state directly. See
             // editor.slint.
-            if !root.on-start && !root.phone: Workspace {
+            if !root.on-start && !root.phone && !root.batch-panel.shown: Workspace {
                 vertical-stretch: 1;
             }
 
@@ -1136,6 +1172,53 @@ export component App inherits Window {
         locate(id) => { root.relink-locate(id); }
         remove(id) => { root.relink-remove(id); }
         dismiss => { root.relink-dismiss(); }
+    }
+
+    // The video jobs: their tabs, the dialog that adds them, the panel of
+    // the one chosen. See batch/ and panes/batch.rs.
+    in property <[BatchTabData]> batch-tabs;
+    in property <[string]> batch-languages;
+    in property <[string]> batch-files;
+    in property <[string]> batch-review;
+    in property <BatchDialogData> batch-dialog;
+    in property <BatchPanelData> batch-panel;
+    callback batch-open-dialog();
+    callback batch-dialog-closed();
+    callback batch-links-edited(text: string);
+    callback batch-choose-files();
+    callback batch-remove-file(index: int);
+    callback batch-language-changed(index: int);
+    callback batch-gender-changed(index: int);
+    callback batch-add(start: bool);
+    callback batch-select(id: string);
+    callback batch-close(id: string);
+    callback batch-cancel(id: string);
+    callback batch-start(id: string);
+    callback batch-tab-language(id: string, index: int);
+    callback batch-tab-gender(id: string, index: int);
+    callback batch-source-pasted(id: string, text: string);
+    callback batch-use-source(id: string);
+    callback batch-open-folder(id: string);
+
+    BatchAddDialog {
+        inset-top: root.safe-area-insets.top;
+        inset-bottom: root.safe-area-insets.bottom;
+        inset-left: root.safe-area-insets.left;
+        inset-right: root.safe-area-insets.right;
+        x: 0;
+        y: root.sheets-top;
+        width: root.width;
+        height: root.height - root.sheets-top;
+        data: root.batch-dialog;
+        languages: root.batch-languages;
+        files: root.batch-files;
+        closed => { root.batch-dialog-closed(); }
+        links-edited(text) => { root.batch-links-edited(text); }
+        choose-files => { root.batch-choose-files(); }
+        remove-file(index) => { root.batch-remove-file(index); }
+        language-changed(index) => { root.batch-language-changed(index); }
+        gender-changed(index) => { root.batch-gender-changed(index); }
+        add(start) => { root.batch-add(start); }
     }
 
     // A question before something is thrown away, over the workspace;

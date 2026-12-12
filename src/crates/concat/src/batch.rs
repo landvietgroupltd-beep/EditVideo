@@ -256,6 +256,25 @@ impl Supervisor {
         self.save();
     }
 
+    /// Changes the language and voice of a tab still waiting in the queue.
+    /// Refused (false) once a worker has it, or for no such tab.
+    pub fn set_options(&mut self, id: &str, language: &str, gender: Gender) -> bool {
+        if self.workers.contains_key(id) || self.fetches.contains_key(id) {
+            return false;
+        }
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id && t.state == JobState::Queued)
+        else {
+            return false;
+        };
+        tab.language = language.to_owned();
+        tab.gender = gender;
+        self.save();
+        true
+    }
+
     /// Stops the tab's worker (and what it started) and marks it
     /// `Cancelled`. A tab that already finished is left as it is.
     pub fn cancel(&mut self, id: &str) {
@@ -894,6 +913,26 @@ mod tests {
         s.start(&ids[0]);
         s.tick();
         assert_eq!(running(&s), 1);
+    }
+
+    #[test]
+    fn options_change_only_while_queued() {
+        let scratch = Scratch::new("options");
+        let mut s = supervisor(&scratch, 1);
+        let ids = s.add(links(2), "ph", Gender::Female, false);
+        assert!(s.set_options(&ids[0], "xx", Gender::Male));
+        assert_eq!(s.tabs()[0].language, "xx");
+        assert_eq!(s.tabs()[0].gender, Gender::Male);
+        // Saved, so a restart keeps the choice.
+        drop(s);
+        let mut s = supervisor(&scratch, 1);
+        assert_eq!(s.tabs()[0].gender, Gender::Male);
+        s.start(&ids[0]);
+        s.tick();
+        assert!(matches!(s.tabs()[0].state, JobState::Running(_)));
+        assert!(!s.set_options(&ids[0], "ph", Gender::Female));
+        assert_eq!(s.tabs()[0].gender, Gender::Male);
+        assert!(!s.set_options("nope", "ph", Gender::Female));
     }
 
     #[test]

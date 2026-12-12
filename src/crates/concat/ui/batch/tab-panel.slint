@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+import { I18n } from "../i18n.slint";
+import { Theme } from "../theme/theme.slint";
+import { Glyph, Icon } from "../icons.slint";
+import { Button, CopyChip, Progress } from "../primitives/modal.slint";
+import { Select } from "../primitives/select.slint";
+import { SegmentedControl } from "../primitives/segmented-control.slint";
+import { BatchLook } from "tab-bar.slint";
+
+/// The tab that is chosen, for the panel or the finished strip.
+export struct BatchPanelData {
+    /// the panel stands in for the editor: the tab is not finished
+    shown: bool,
+    /// the strip over the editor: the tab is finished and its project open
+    strip: bool,
+    id: string,
+    title: string,
+    /// the link or the file it was made from
+    source: string,
+    /// "view-source:" and the link, for a link that needs its page
+    view-source: string,
+    /// as BatchTabData's
+    state: int,
+    step: int,
+    fraction: float,
+    /// why it failed
+    message: string,
+    language: int,
+    gender: int,
+    /// language and voice can still change
+    editable: bool,
+    /// "Page source pasted (1.2 MB)", or empty
+    pasted: string,
+    export-path: string,
+    caption: string,
+}
+
+// The steps, one a row: done, under way with its bar, or to come.
+component StepRow inherits HorizontalLayout {
+    in property <string> name;
+    /// 0 to come, 1 under way, 2 done, 3 where it stopped
+    in property <int> status;
+    in property <float> fraction;
+
+    spacing: 10px;
+    height: 24px;
+
+    VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            background: root.status == 2 ? Theme.green
+                : root.status == 1 ? Theme.accent
+                : root.status == 3 ? Theme.danger
+                : Colors.transparent;
+            border-width: root.status == 0 ? 1px : 0px;
+            border-color: Theme.line-strong;
+
+            if root.status == 2: Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                glyph: Glyph.check;
+                size: 10px;
+                weight: 2.6;
+                tint: Theme.on-green;
+            }
+        }
+    }
+
+    Text {
+        text: root.name;
+        width: 190px;
+        vertical-alignment: center;
+        color: root.status == 0 ? Theme.fg-dim : Theme.fg;
+        font-size: Theme.fs;
+        font-weight: root.status == 1 ? Theme.weight-title : Theme.weight-body;
+    }
+
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        if root.status == 1: Progress {
+            value: root.fraction;
+            live: true;
+        }
+    }
+}
+
+// The picker of a tab's language and voice.
+component Options inherits HorizontalLayout {
+    in property <[string]> languages;
+    in property <int> language;
+    in property <int> gender;
+    in property <bool> enabled;
+
+    callback language-changed(index: int);
+    callback gender-changed(index: int);
+
+    spacing: 10px;
+
+    Select {
+        horizontal-stretch: 2;
+        options: root.languages;
+        current: root.language;
+        enabled: root.enabled;
+        changed(index) => { root.language-changed(index); }
+    }
+
+    SegmentedControl {
+        horizontal-stretch: 1;
+        options: [I18n.t("batch.male"), I18n.t("batch.female")];
+        current: root.gender;
+        enabled: root.enabled;
+        changed(index) => { root.gender-changed(index); }
+    }
+}
+
+// What stands in for the editor while the chosen tab is still being made:
+// how far it has come, and what it needs from the person.
+export component BatchTabPanel inherits Rectangle {
+    in property <BatchPanelData> data;
+    in property <[string]> languages;
+
+    callback cancel(id: string);
+    callback start(id: string);
+    callback language-changed(id: string, index: int);
+    callback gender-changed(id: string, index: int);
+    callback source-pasted(id: string, text: string);
+    callback use-source(id: string);
+
+    property <[string]> steps: [
+        I18n.t("batch.stepDownload"),
+        I18n.t("batch.stepAnalyze"),
+        I18n.t("batch.stepScript"),
+        I18n.t("batch.stepIsolate"),
+        I18n.t("batch.stepVoice"),
+        I18n.t("batch.stepBuild"),
+        I18n.t("batch.stepVerify"),
+        I18n.t("batch.stepExport"),
+        I18n.t("batch.stepCaption"),
+    ];
+    property <int> state: root.data.state;
+
+    background: Theme.page;
+
+    Flickable {
+        content-height: Math.max(self.height, card.preferred-height + 48px);
+
+        card := Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: 24px;
+            width: Math.min(640px, parent.width - 32px);
+            height: body.preferred-height;
+            background: Theme.panel;
+            border-radius: Theme.r-xl;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            body := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                // The title, its state and where it comes from.
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: root.data.title;
+                        color: Theme.fg;
+                        font-size: Theme.fs-xl;
+                        font-weight: Theme.weight-title;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        height: 22px;
+                        width: chip.preferred-width;
+                        border-radius: self.height / 2;
+                        background: Theme.field;
+
+                        chip := HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 10px;
+                            spacing: 6px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: BatchLook.dot(root.state);
+                                }
+                            }
+
+                            Text {
+                                text: BatchLook.label(root.state);
+                                color: Theme.fg-muted;
+                                font-size: Theme.fs-sm;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.data.source;
+                    color: Theme.fg-dim;
+                    font-size: Theme.fs-sm;
+                    font-family: Theme.font-technical;
+                    overflow: elide;
+                }
+
+                // Language and voice: chosen per tab while it waits.
+                if root.state == 0 || root.state == 1: Options {
+                    languages: root.languages;
+                    language: root.data.language;
+                    gender: root.data.gender;
+                    enabled: root.data.editable;
+                    language-changed(index) => { root.language-changed(root.data.id, index); }
+                    gender-changed(index) => { root.gender-changed(root.data.id, index); }
+                }
+
+                // The link needs the page's source: the fdown way.
+                if root.state == 3: VerticalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: I18n.t("batch.needsSourceHint");
+                        color: Theme.fg;
+                        font-size: Theme.fs;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: I18n.t("batch.needsSourceSteps");
+                        color: Theme.fg-muted;
+                        font-size: Theme.fs;
+                        wrap: word-wrap;
+                    }
+
+                    if root.data.view-source != "": HorizontalLayout {
+                        spacing: 8px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 26px;
+                            border-radius: Theme.r-sm;
+                            background: Theme.well;
+
+                            Text {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                text: root.data.view-source;
+                                color: Theme.fg;
+                                font-size: Theme.fs-sm;
+                                font-family: Theme.font-technical;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            CopyChip { text: root.data.view-source; }
+                        }
+                    }
+
+                    // The page source is pasted here and goes straight to
+                    // the window: megabytes of a page drawn as text would
+                    // stall it, so the box only says how much it holds.
+                    paste-box := Rectangle {
+                        height: 84px;
+                        border-radius: Theme.r;
+                        background: hidden.has-focus ? Theme.field-active : Theme.field;
+                        border-width: 1px;
+                        border-color: hidden.has-focus ? Theme.accent : Theme.line-strong;
+
+                        TouchArea {
+                            mouse-cursor: MouseCursor.text;
+                            clicked => { hidden.focus(); }
+                        }
+
+                        hidden := TextInput {
+                            x: 0;
+                            y: 0;
+                            width: 1px;
+                            height: 1px;
+                            opacity: 0;
+                            single-line: false;
+                            edited => {
+                                if (self.text != "") {
+                                    root.source-pasted(root.data.id, self.text);
+                                    self.text = "";
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 4px;
+
+                            Text {
+                                text: root.data.pasted != "" ? root.data.pasted
+                                    : I18n.t("batch.pasteHere");
+                                horizontal-alignment: center;
+                                color: root.data.pasted != "" ? Theme.green : Theme.fg-muted;
+                                font-size: Theme.fs;
+                            }
+
+                            Text {
+                                text: I18n.t("batch.pasteKeys");
+                                horizontal-alignment: center;
+                                color: Theme.fg-dim;
+                                font-size: Theme.fs-sm;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        Button {
+                            label: I18n.t("batch.paste");
+                            glyph: Glyph.copy;
+                            clicked => {
+                                hidden.focus();
+                                hidden.paste();
+                            }
+                        }
+
+                        Button {
+                            label: I18n.t("batch.useSource");
+                            glyph: Glyph.import;
+                            primary: true;
+                            enabled: root.data.pasted != "";
+                            clicked => { root.use-source(root.data.id); }
+                        }
+                    }
+                }
+
+                // How far it has come.
+                if root.state != 3: VerticalLayout {
+                    spacing: 2px;
+
+                    if root.state == 2: Progress {
+                        value: (Math.max(root.data.step, 0) + root.data.fraction) / 9;
+                        live: true;
+                    }
+
+                    if root.state == 2: Rectangle { height: 8px; }
+
+                    for name[index] in root.steps: StepRow {
+                        name: name;
+                        fraction: root.data.fraction;
+                        status: index < root.data.step ? 2
+                            : index == root.data.step && root.state == 2 ? 1
+                            : index == root.data.step && root.state == 4 ? 3
+                            : 0;
+                    }
+                }
+
+                // Why it stopped.
+                if root.state == 4: Rectangle {
+                    height: why.preferred-height;
+                    border-radius: Theme.r;
+                    background: Theme.danger-wash;
+
+                    why := HorizontalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+
+                        Text {
+                            text: root.data.message;
+                            color: Theme.fg;
+                            font-size: Theme.fs;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+
+                        VerticalLayout {
+                            alignment: LayoutAlignment.start;
+                            CopyChip { text: root.data.message; }
+                        }
+                    }
+                }
+
+                if root.state == 1: Text {
+                    text: I18n.t("batch.waitingHint");
+                    color: Theme.fg-muted;
+                    font-size: Theme.fs;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    if root.state == 1 || root.state == 2: Button {
+                        label: I18n.t("batch.cancelJob");
+                        danger: true;
+                        clicked => { root.cancel(root.data.id); }
+                    }
+
+                    if root.state == 0: Button {
+                        label: I18n.t("batch.startEdit");
+                        glyph: Glyph.sparkle;
+                        primary: true;
+                        clicked => { root.start(root.data.id); }
+                    }
+
+                    if root.state == 3 || root.state == 4 || root.state == 5: Button {
+                        label: I18n.t("batch.runAgain");
+                        glyph: Glyph.reset;
+                        primary: root.state != 3;
+                        clicked => { root.start(root.data.id); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Over the editor, for a finished tab whose project is open: where the
+// video went, its caption, and what to look at again.
+export component BatchDoneStrip inherits Rectangle {
+    in property <BatchPanelData> data;
+    in property <[string]> review;
+
+    callback open-folder(id: string);
+
+    height: lines.preferred-height;
+    background: Theme.panel;
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    lines := VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 6px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            height: 28px;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: BatchLook.dot(root.data.state);
+                }
+            }
+
+            Text {
+                text: I18n.t("batch.exportedTo");
+                color: Theme.fg-muted;
+                font-size: Theme.fs;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.data.export-path;
+                color: Theme.fg;
+                font-size: Theme.fs-sm;
+                font-family: Theme.font-technical;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            Button {
+                label: I18n.t("batch.openFolder");
+                glyph: Glyph.folder;
+                clicked => { root.open-folder(root.data.id); }
+            }
+
+            Rectangle { width: 8px; }
+
+            Text {
+                text: I18n.t("batch.caption");
+                color: Theme.fg-muted;
+                font-size: Theme.fs;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.data.caption != "" ? root.data.caption : "—";
+                color: Theme.fg;
+                font-size: Theme.fs-sm;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                CopyChip { text: root.data.caption; }
+            }
+        }
+
+        if root.review.length > 0: HorizontalLayout {
+            spacing: 6px;
+            height: 22px;
+
+            Text {
+                text: I18n.t("batch.checkThese");
+                color: Theme.warn;
+                font-size: Theme.fs-sm;
+                vertical-alignment: center;
+            }
+
+            Flickable {
+                horizontal-stretch: 1;
+                content-width: times.preferred-width;
+                content-height: self.height;
+
+                times := HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    for item in root.review: Rectangle {
+                        height: 22px;
+                        width: label.preferred-width + 18px;
+                        border-radius: self.height / 2;
+                        background: Theme.field;
+
+                        label := Text {
+                            x: 9px;
+                            text: item;
+                            color: Theme.fg;
+                            font-size: Theme.fs-sm;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

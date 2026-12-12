@@ -15,6 +15,7 @@
 //! export sheet is the first, and the shape the rest follow.
 
 pub mod assistant;
+pub mod batch;
 pub mod captions;
 pub mod export;
 pub mod glide;
@@ -60,6 +61,8 @@ pub enum Msg {
     Sounds(sounds::SoundsMsg),
     /// To the Claude assistant.
     Assistant(assistant::AssistantMsg),
+    /// To the batch tabs.
+    Batch(batch::BatchMsg),
 }
 
 /// What a message says in the log: the activity trail of what the person
@@ -85,6 +88,9 @@ pub fn activity(msg: &Msg) -> Option<Activity> {
         // stream of events.
         Msg::Assistant(msg) => {
             return assistant::activity(msg).map(|(level, line)| Activity::once(level, line));
+        }
+        Msg::Batch(msg) => {
+            return batch::activity(msg).map(|(level, line)| Activity::once(level, line));
         }
         Msg::Monitor(MonitorMsg::Frame(..) | MonitorMsg::Request | MonitorMsg::Refine)
         | Msg::Timeline(

@@ -431,7 +431,10 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                     let to_library = studio.sounds.shown
                         && !paths.is_empty()
                         && paths.iter().all(|path| concat_host::sounds::is_sound(path));
-                    if studio.on_start {
+                    if studio.batch.dialog.open {
+                        // Videos dropped on the Add videos dialog join it.
+                        studio.handle(Msg::Batch(panes::batch::BatchMsg::FilesAdded(paths)));
+                    } else if studio.on_start {
                         // On the launch screen there is no project to
                         // import into: a dropped project opens, and media
                         // starts one.
@@ -765,6 +768,10 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         editor.set_seats(ModelRc::from(models.seats.clone()));
         editor.set_dividers(ModelRc::from(models.dividers.clone()));
         app.set_recents(ModelRc::from(models.recents.clone()));
+        app.set_batch_tabs(ModelRc::from(models.batch_tabs.clone()));
+        app.set_batch_files(ModelRc::from(models.batch_files.clone()));
+        app.set_batch_languages(ModelRc::from(models.batch_languages.clone()));
+        app.set_batch_review(ModelRc::from(models.batch_review.clone()));
         editor.set_text_presets(ModelRc::from(models.text_presets.clone()));
         editor.set_style_presets(ModelRc::from(models.style_presets.clone()));
         editor.set_language_presets(ModelRc::from(models.language_presets.clone()));
@@ -2362,6 +2369,68 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         state.confirm = None;
     }));
 
+    // ── the batch tabs ──
+    {
+        use panes::batch::BatchMsg;
+        let id = |id: SharedString| id.to_string();
+        app.on_batch_open_dialog(on_window!(|state| {
+            state.handle(Msg::Batch(BatchMsg::OpenDialog));
+        }));
+        app.on_batch_dialog_closed(on_window!(|state| {
+            state.handle(Msg::Batch(BatchMsg::CloseDialog));
+        }));
+        app.on_batch_links_edited(on_window!(|state, text: SharedString| {
+            state.handle(Msg::Batch(BatchMsg::LinksEdited(text.to_string())));
+        }));
+        app.on_batch_choose_files(on_window!(|state| {
+            state.handle(Msg::Batch(BatchMsg::ChooseFiles));
+        }));
+        app.on_batch_remove_file(on_window!(|state, index: i32| {
+            state.handle(Msg::Batch(BatchMsg::RemoveFile(index.max(0) as usize)));
+        }));
+        app.on_batch_language_changed(on_window!(|state, index: i32| {
+            state.handle(Msg::Batch(BatchMsg::LanguageChanged(index)));
+        }));
+        app.on_batch_gender_changed(on_window!(|state, index: i32| {
+            state.handle(Msg::Batch(BatchMsg::GenderChanged(index)));
+        }));
+        app.on_batch_add(on_window!(|state, start: bool| {
+            state.handle(Msg::Batch(BatchMsg::Add { start }));
+        }));
+        app.on_batch_select(on_window!(|state, tab: SharedString| {
+            state.handle(Msg::Batch(BatchMsg::Select(id(tab))));
+        }));
+        app.on_batch_close(on_window!(|state, tab: SharedString| {
+            state.handle(Msg::Batch(BatchMsg::Close(id(tab))));
+        }));
+        app.on_batch_cancel(on_window!(|state, tab: SharedString| {
+            state.handle(Msg::Batch(BatchMsg::Cancel(id(tab))));
+        }));
+        app.on_batch_start(on_window!(|state, tab: SharedString| {
+            state.handle(Msg::Batch(BatchMsg::Start(id(tab))));
+        }));
+        app.on_batch_tab_language(on_window!(|state, tab: SharedString, index: i32| {
+            state.handle(Msg::Batch(BatchMsg::TabLanguage(id(tab), index)));
+        }));
+        app.on_batch_tab_gender(on_window!(|state, tab: SharedString, index: i32| {
+            state.handle(Msg::Batch(BatchMsg::TabGender(id(tab), index)));
+        }));
+        app.on_batch_source_pasted(on_window!(
+            |state, tab: SharedString, text: SharedString| {
+                state.handle(Msg::Batch(BatchMsg::SourceEdited(
+                    id(tab),
+                    text.to_string(),
+                )));
+            }
+        ));
+        app.on_batch_use_source(on_window!(|state, tab: SharedString| {
+            state.handle(Msg::Batch(BatchMsg::UseSource(id(tab))));
+        }));
+        app.on_batch_open_folder(on_window!(|state, tab: SharedString| {
+            state.handle(Msg::Batch(BatchMsg::OpenFolder(id(tab))));
+        }));
+    }
+
     app.on_relink_all(on_window!(|state| {
         state.handle(Msg::Relink(RelinkMsg::RelinkAll));
     }));
@@ -3317,6 +3386,36 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         },
     );
 
+    // The batch supervisor's turn: its workers' progress read, finished
+    // ones reaped, queued ones started; only the tabs are redrawn unless a
+    // finished tab's project was opened.
+    let batch_tick = slint::Timer::default();
+    batch_tick.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(500),
+        || {
+            Shell::with(|shell, app| {
+                let redraw = {
+                    // An edit under way holds the studio: next turn, then.
+                    let Ok(mut studio) = shell.studio.try_borrow_mut() else {
+                        return;
+                    };
+                    panes::batch::tick(&mut studio)
+                };
+                match redraw {
+                    panes::batch::Redraw::Nothing => {}
+                    panes::batch::Redraw::Batch => {
+                        shell.studio.borrow().batch.publish(&app, &shell.models);
+                    }
+                    panes::batch::Redraw::All => {
+                        shell.studio.borrow_mut().refresh_art();
+                        shell.studio.borrow().publish(&app, &shell.models);
+                    }
+                }
+            });
+        },
+    );
+
     let reader_sweep = slint::Timer::default();
     let quiet = std::cell::Cell::new((u64::MAX, false));
     let pressure = std::cell::Cell::new(concat_render::memory::pressure());
@@ -3367,6 +3466,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
 
     let result = app.run();
     drop(reader_sweep);
+    drop(batch_tick);
     if result.is_ok() {
         log::debug!("close: event loop exited (ok={})", result.is_ok());
     } else {

@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+import { I18n } from "../i18n.slint";
+import { Theme } from "../theme/theme.slint";
+import { Glyph, Icon } from "../icons.slint";
+import { Button, Modal } from "../primitives/modal.slint";
+import { IconButton } from "../primitives/panel.slint";
+import { Select } from "../primitives/select.slint";
+import { SegmentedControl } from "../primitives/segmented-control.slint";
+
+export struct BatchDialogData {
+    open: bool,
+    /// the links typed or pasted, one a line
+    links: string,
+    /// the language profile picked, by its place in the list
+    language: int,
+    /// 0 male, 1 female
+    gender: int,
+    /// why the last Add was refused
+    error: string,
+    /// a standing note: the queue is in another PAO, the profiles did not read
+    note: string,
+    can-add: bool,
+}
+
+// A field of several lines. As `Field` does, it is seeded from `value`
+// and reports through `edited`, and is never re-seeded while typed into.
+export component BatchTextArea inherits Rectangle {
+    in property <string> value;
+    in property <string> placeholder;
+    in property <bool> technical;
+
+    callback edited(text: string);
+
+    property <string> draft;
+    init => { root.draft = root.value; }
+    changed value => {
+        if (!input.has-focus) {
+            root.draft = root.value;
+        }
+    }
+
+    border-radius: Theme.r;
+    background: Theme.field;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Colors.transparent;
+    clip: true;
+
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
+
+    Flickable {
+        x: 10px;
+        y: 8px;
+        width: parent.width - 20px;
+        height: parent.height - 16px;
+        content-height: Math.max(self.height, input.preferred-height);
+
+        input := TextInput {
+            width: parent.width;
+            text <=> root.draft;
+            single-line: false;
+            wrap: word-wrap;
+            color: Theme.fg;
+            font-size: Theme.fs;
+            font-family: root.technical ? Theme.font-technical : Theme.font;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.on-accent;
+            edited => { root.edited(self.text); }
+        }
+
+        if root.draft == "": Text {
+            width: parent.width;
+            text: root.placeholder;
+            color: Theme.fg-dim;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// "Add videos": links or MP4 files, the language and the voice for all of
+// them, then Start edit, or Add to start them later.
+export component BatchAddDialog inherits Modal {
+    in property <BatchDialogData> data;
+    in property <[string]> languages;
+    in property <[string]> files;
+
+    callback links-edited(text: string);
+    callback choose-files();
+    callback remove-file(index: int);
+    callback language-changed(index: int);
+    callback gender-changed(index: int);
+    callback add(start: bool);
+
+    open: root.data.open;
+    title: I18n.t("batch.addVideosTitle");
+    glyph: Glyph.film;
+    surface-width: 560px;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        Text {
+            text: I18n.t("batch.linksHint");
+            color: Theme.fg-muted;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+        }
+
+        BatchTextArea {
+            height: 120px;
+            technical: true;
+            value: root.data.links;
+            placeholder: I18n.t("batch.linksPlaceholder");
+            edited(text) => { root.links-edited(text); }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+
+            Button {
+                label: I18n.t("batch.chooseFiles");
+                glyph: Glyph.import;
+                clicked => { root.choose-files(); }
+            }
+
+            Text {
+                text: I18n.t("batch.dropHint");
+                color: Theme.fg-dim;
+                font-size: Theme.fs-sm;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+
+        if root.files.length > 0: VerticalLayout {
+            spacing: 4px;
+
+            for file[index] in root.files: HorizontalLayout {
+                spacing: 8px;
+                height: 24px;
+
+                VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        glyph: Glyph.film;
+                        size: 13px;
+                        tint: Theme.fg-muted;
+                    }
+                }
+
+                Text {
+                    text: file;
+                    color: Theme.fg;
+                    font-size: Theme.fs;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+
+                IconButton {
+                    glyph: Glyph.close;
+                    label: I18n.t("batch.removeFile");
+                    clicked => { root.remove-file(index); }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+
+            VerticalLayout {
+                spacing: 4px;
+                horizontal-stretch: 2;
+
+                Text {
+                    text: I18n.t("batch.language");
+                    color: Theme.fg-muted;
+                    font-size: Theme.fs-sm;
+                }
+
+                Select {
+                    options: root.languages;
+                    current: root.data.language;
+                    enabled: root.languages.length > 0;
+                    changed(index) => { root.language-changed(index); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                horizontal-stretch: 1;
+
+                Text {
+                    text: I18n.t("batch.voice");
+                    color: Theme.fg-muted;
+                    font-size: Theme.fs-sm;
+                }
+
+                SegmentedControl {
+                    options: [I18n.t("batch.male"), I18n.t("batch.female")];
+                    current: root.data.gender;
+                    changed(index) => { root.gender-changed(index); }
+                }
+            }
+        }
+
+        if root.data.note != "": Text {
+            text: root.data.note;
+            color: Theme.warn;
+            font-size: Theme.fs-sm;
+            wrap: word-wrap;
+        }
+
+        if root.data.error != "": Text {
+            text: root.data.error;
+            color: Theme.danger;
+            font-size: Theme.fs-sm;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            Button {
+                label: I18n.t("common.cancel");
+                ghost: true;
+                clicked => { root.closed(); }
+            }
+
+            Button {
+                label: I18n.t("batch.addOnly");
+                enabled: root.data.can-add;
+                clicked => { root.add(false); }
+            }
+
+            Button {
+                label: I18n.t("batch.startEdit");
+                glyph: Glyph.sparkle;
+                primary: true;
+                enabled: root.data.can-add;
+                clicked => { root.add(true); }
+            }
+        }
+    }
+}
