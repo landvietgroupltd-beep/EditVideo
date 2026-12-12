@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+//! Job files: the spec a worker is given, the steps it walks through and
+//! the progress lines it reports.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Which voice reads the script.
+pub enum Gender {
+    /// A male voice.
+    Male,
+    /// A female voice.
+    Female,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Where a job's video comes from.
+pub enum Source {
+    /// A page link yt-dlp downloads.
+    Url(String),
+    /// A video already on disk.
+    File(PathBuf),
+}
+
+/// The contents of `job.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSpec {
+    /// Job id, also its folder name.
+    pub id: String,
+    /// Where the video comes from.
+    pub source: Source,
+    /// A language profile id.
+    pub language: String,
+    /// Which of the profile's voices reads the script.
+    pub gender: Gender,
+    /// The project folder the job works in.
+    pub project_dir: PathBuf,
+    /// The Gemini model that analyses and writes.
+    pub gemini_model: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A stage of a job, in order.
+pub enum Step {
+    /// Fetch the source video.
+    Download,
+    /// Gemini reads the video.
+    Analyze,
+    /// Gemini writes the new script.
+    Script,
+    /// Split the music from the old voice.
+    Isolate,
+    /// ElevenLabs reads the script.
+    Voice,
+    /// Assemble the project.
+    Build,
+    /// Check the result.
+    Verify,
+    /// Render the video.
+    Export,
+    /// Write the sales caption.
+    Caption,
+}
+
+impl Step {
+    /// The marker file under `<project>/batch/` whose presence says the
+    /// step is done.
+    pub fn file(self) -> &'static str {
+        match self {
+            Step::Download => "source.mp4",
+            Step::Analyze => "analysis.json",
+            Step::Script => "script.json",
+            Step::Isolate => "music.wav",
+            Step::Voice => "vo.json",
+            Step::Build => "build.done",
+            Step::Verify => "verify.json",
+            Step::Export => "export.done",
+            Step::Caption => "caption.txt",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One progress report from a worker.
+pub struct Progress {
+    /// The step running.
+    pub step: Step,
+    /// How far through that step, 0 to 1.
+    pub fraction: f32,
+    /// What it is doing, for a person.
+    pub message: String,
+}
+
+impl Progress {
+    /// One JSON line, no trailing newline.
+    pub fn line(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Reads a line `line` wrote; `None` for anything else a worker prints.
+    pub fn parse(line: &str) -> Option<Progress> {
+        serde_json::from_str(line.trim()).ok()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Where a job stands.
+pub enum JobState {
+    /// Waiting for a worker.
+    Queued,
+    /// A worker is on this step.
+    Running(Step),
+    /// The link failed; the user must supply the page source or file.
+    NeedsSource,
+    /// Finished, but these problems need a person's look.
+    NeedsReview(Vec<String>),
+    /// Exported.
+    Done,
+    /// Stopped with this reason.
+    Failed(String),
+    /// The user stopped it.
+    Cancelled,
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_line_round_trips() {
+        let p = Progress {
+            step: Step::Voice,
+            fraction: 0.5,
+            message: "line 3 of 6".into(),
+        };
+        assert_eq!(Progress::parse(&p.line()), Some(p));
+        assert_eq!(Progress::parse("not json"), None);
+    }
+
+    #[test]
+    fn job_spec_round_trips_json() {
+        for source in [
+            Source::Url("https://fb.watch/x".into()),
+            Source::File("C:/v/a.mp4".into()),
+        ] {
+            let spec = JobSpec {
+                id: "j1".into(),
+                source,
+                language: "ph".into(),
+                gender: Gender::Female,
+                project_dir: "C:/p".into(),
+                gemini_model: "gemini-2.5-pro".into(),
+            };
+            let text = serde_json::to_string(&spec).unwrap();
+            assert_eq!(serde_json::from_str::<JobSpec>(&text).unwrap(), spec);
+        }
+    }
+
+    #[test]
+    fn steps_have_marker_files() {
+        assert_eq!(Step::Download.file(), "source.mp4");
+        assert_eq!(Step::Caption.file(), "caption.txt");
+    }
+}

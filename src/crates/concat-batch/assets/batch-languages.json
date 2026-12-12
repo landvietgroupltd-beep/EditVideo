@@ -1,0 +1,12 @@
+[
+  {
+    "id": "ph",
+    "label": "Philippines (English text, Taglish voice)",
+    "gemini_text_language": "English",
+    "gemini_voice_language": "Taglish (Filipino mixed with English)",
+    "elevenlabs_language_code": "fil",
+    "elevenlabs_model": "eleven_v3",
+    "voice_male": "TODO_MALE",
+    "voice_female": "TODO_FEMALE"
+  }
+]

@@ -1316,6 +1316,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "concat-batch"
+version = "0.2.12"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "concat-cli"
 version = "0.2.12"
 dependencies = [
