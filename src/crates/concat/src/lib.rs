@@ -32,6 +32,7 @@ mod ui {
 }
 
 mod batch_volume;
+pub mod batch_worker;
 mod chips;
 mod dock;
 mod effect_names;
@@ -126,8 +127,12 @@ use ui::*;
 /// do it.
 pub fn load_speech_keys(dirs: &concat_host::AppDirs) {
     let preferences = prefs::Preferences::load(dirs);
-    if let Some(key) = &preferences.elevenlabs_key {
-        concat_speech::elevenlabs::set_key(key);
+    if let Some(key) = preferences
+        .elevenlabs_key
+        .as_deref()
+        .and_then(concat_host::secrets::unprotect)
+    {
+        concat_speech::elevenlabs::set_key(&key);
     }
 }
 

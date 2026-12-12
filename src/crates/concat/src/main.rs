@@ -98,6 +98,18 @@ fn main() -> Result<(), slint::PlatformError> {
             slint::PlatformError::Other(error)
         });
     }
+    // One batch-localize job, for the window's supervisor: standard output
+    // carries its progress lines, its log goes in the job's own folder.
+    if let Ok(Launch::BatchJob(job)) = &launch {
+        let code = match concat::batch_worker::run(job) {
+            Ok(code) => code,
+            Err(error) => {
+                log::error!("batch: {error}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
     // A desktop's console is its standard error, which a packaged build
     // has wired to nowhere; hence the file underneath it.
     concat::open_logging(None);
@@ -136,6 +148,7 @@ fn main() -> Result<(), slint::PlatformError> {
         | Launch::WhisperCpu
         | Launch::Mcp(_)
         | Launch::ProbeEncoders
+        | Launch::BatchJob(_)
         | Launch::Worker(_) => Ok(()),
     }
 }

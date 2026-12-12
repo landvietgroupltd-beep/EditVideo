@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: PAO [--project <PROJECT_DIRECTORY> | --software | --mcp [auto|window|headless] | --schema | --version | --smoke | --smoke-export <CLIP> | --smoke-live | --smoke-assistant <CLI> | --whisper-cpu]";
+const USAGE: &str = "usage: PAO [--project <PROJECT_DIRECTORY> | --software | --mcp [auto|window|headless] | --batch-job <JOB_FILE> | --schema | --version | --smoke | --smoke-export <CLIP> | --smoke-live | --smoke-assistant <CLI> | --whisper-cpu]";
 
 /// The flag the window starts its encoder helper with.
 pub const PROBE_ENCODERS: &str = concat_media::encode::apart::FLAG;
@@ -81,6 +81,12 @@ pub enum Launch {
     /// encoder that crashes takes this worker down and not the editor
     /// (see `concat_worker`).
     Worker(String),
+    /// Run one batch-localize job, described by the `job.json` named, with
+    /// no window, saying how it goes as one JSON line per step on standard
+    /// output, and exit: 0 when done or done with things to review, 2 when
+    /// the link needs the user's page source, 1 otherwise. Not for a
+    /// person: the window starts one of these for each video tab.
+    BatchJob(PathBuf),
 }
 
 /// No arguments preserves the launch screen; a project names its directory.
@@ -110,6 +116,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Launch, String>
             .filter(|job| !job.is_empty())
             .ok_or_else(|| "--worker requires a job's name".to_string())?;
         Launch::Worker(job)
+    } else if option == "--batch-job" {
+        let job = args
+            .next()
+            .filter(|job| !job.is_empty())
+            .ok_or_else(|| "--batch-job requires a job file".to_string())?;
+        Launch::BatchJob(PathBuf::from(job))
     } else if option == "--mcp" {
         match args.next() {
             None => Launch::Mcp(None),
@@ -202,6 +214,21 @@ mod tests {
             vec!["--smoke", "--project", "one"],
             vec!["--version", "extra"],
             vec!["--project", "one", "--smoke"],
+        ] {
+            assert!(parse_strs(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn batch_job_takes_a_job_file() {
+        assert_eq!(
+            parse_strs(&["--batch-job", "x.json"]).unwrap(),
+            Launch::BatchJob("x.json".into())
+        );
+        for args in [
+            vec!["--batch-job"],
+            vec!["--batch-job", ""],
+            vec!["--batch-job", "x.json", "extra"],
         ] {
             assert!(parse_strs(&args).is_err(), "{args:?}");
         }

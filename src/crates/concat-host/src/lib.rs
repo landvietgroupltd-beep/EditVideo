@@ -53,6 +53,7 @@ pub mod record;
 pub mod reframe;
 pub mod reverse;
 mod route;
+pub mod secrets;
 pub mod session;
 pub mod sounds;
 pub mod stabilize;

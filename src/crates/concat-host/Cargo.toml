@@ -94,6 +94,8 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Threading",
   # route.rs: the per-user proxy settings, and the proxy script they name.
   "Win32_Networking_WinHttp",
+  # secrets.rs: DPAPI, which seals the API keys in the settings file.
+  "Win32_Security_Cryptography",
 ] }
 
 [dev-dependencies]

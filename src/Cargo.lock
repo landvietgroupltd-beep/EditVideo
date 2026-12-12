@@ -1253,6 +1253,7 @@ dependencies = [
  "block2 0.6.2",
  "concat-api",
  "concat-assistant",
+ "concat-batch",
  "concat-core",
  "concat-effects",
  "concat-export",

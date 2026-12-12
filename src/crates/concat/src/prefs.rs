@@ -15,7 +15,7 @@
 //! rather than the last to save putting back everything the other changed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -219,8 +219,20 @@ pub struct Preferences {
     pub download_base: Option<String>,
     /// The person's ElevenLabs API key, which ElevenLabs' online Mongolian
     /// voices read with (concat-speech's elevenlabs.rs). Kept here as the
-    /// custom download address is; never logged.
+    /// custom download address is, but sealed by `concat_host::secrets`;
+    /// read it through `unprotect`. Never logged.
     pub elevenlabs_key: Option<String>,
+    /// The person's Gemini API key, which batch localize reads videos and
+    /// writes scripts with. Sealed like `elevenlabs_key`; never logged.
+    pub gemini_key: Option<String>,
+    /// The Gemini model batch localize uses; absent is its default.
+    pub gemini_model: Option<String>,
+    /// The Facebook `cookies.txt` yt-dlp is given for private videos.
+    pub facebook_cookies: Option<PathBuf>,
+    /// Where batch jobs keep their projects; absent is `<Videos>/PAO Batch`.
+    pub batch_dir: Option<PathBuf>,
+    /// How many batch jobs run at once; absent is 3.
+    pub batch_concurrency: Option<u8>,
     /// The Concat API on a socket while the window is open.
     #[serde(default)]
     pub server: ServerPrefs,
@@ -1030,6 +1042,26 @@ mod tests {
         assert_eq!(prefs.dark, Some(false));
         assert_eq!(prefs.last_project_location, None);
         assert_eq!(prefs.project_location(), None);
+    }
+
+    /// A settings file from before keys were sealed holds the key as typed;
+    /// it still reads, and a sealed one reads back through `unprotect`.
+    #[test]
+    fn a_plain_key_from_an_older_file_still_loads() {
+        let old: Preferences =
+            serde_json::from_str(r#"{"elevenlabsKey": "sk_old", "geminiKey": "g_old"}"#).unwrap();
+        let read =
+            |stored: &Option<String>| stored.as_deref().and_then(concat_host::secrets::unprotect);
+        assert_eq!(read(&old.elevenlabs_key).as_deref(), Some("sk_old"));
+        assert_eq!(read(&old.gemini_key).as_deref(), Some("g_old"));
+        let sealed = Preferences {
+            elevenlabs_key: Some(concat_host::secrets::protect("sk_new")),
+            ..Preferences::default()
+        };
+        let text = serde_json::to_string(&sealed).unwrap();
+        assert!(!text.contains("sk_new") || !cfg!(windows), "{text}");
+        let back: Preferences = serde_json::from_str(&text).unwrap();
+        assert_eq!(read(&back.elevenlabs_key).as_deref(), Some("sk_new"));
     }
 
     /// A folder picked with Browse in one project is where the next project

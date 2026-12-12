@@ -352,7 +352,12 @@ impl SettingsPane {
                 self.download_source = Self::download_source(studio).0;
                 self.download_base = studio.prefs.download_base.clone().unwrap_or_default();
                 Self::apply_download_source(studio);
-                self.elevenlabs_key = studio.prefs.elevenlabs_key.clone().unwrap_or_default();
+                self.elevenlabs_key = studio
+                    .prefs
+                    .elevenlabs_key
+                    .as_deref()
+                    .and_then(concat_host::secrets::unprotect)
+                    .unwrap_or_default();
                 concat_speech::elevenlabs::set_key(&self.elevenlabs_key);
                 self.apply_server(studio);
                 self.refresh(studio);
@@ -540,7 +545,8 @@ impl SettingsPane {
                 log::debug!("settings: ElevenLabs key edited");
                 self.elevenlabs_key = key.clone();
                 concat_speech::elevenlabs::set_key(&key);
-                studio.prefs.elevenlabs_key = (!key.is_empty()).then_some(key);
+                studio.prefs.elevenlabs_key =
+                    (!key.is_empty()).then(|| concat_host::secrets::protect(&key));
                 studio.prefs.save(&studio.host.dirs);
                 self.refresh(studio);
             }
