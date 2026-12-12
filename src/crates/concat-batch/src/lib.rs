@@ -4,5 +4,6 @@
 //! Batch localize: language profiles and job files.
 
 pub mod download;
+pub mod gemini;
 pub mod job;
 pub mod lang;
