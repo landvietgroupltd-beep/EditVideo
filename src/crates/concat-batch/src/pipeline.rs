@@ -494,6 +494,9 @@ impl Job<'_> {
         std::fs::create_dir_all(self.file("vo")).map_err(|e| e.to_string())?;
         let mut out = VoiceFile::default();
         let count = analysis.voice.len();
+        // Where the line placed last ends: a line that does not fit may
+        // reach back to it, never over it unless the video ends first.
+        let mut prev_end = 0.0_f64;
         for (i, seg) in analysis.voice.iter().enumerate() {
             if self.cancelled() {
                 return Err(Stop::Cancelled);
@@ -541,16 +544,28 @@ impl Job<'_> {
                         rewrites += 1;
                         let budget = slot.end - slot.start + slot.room_after;
                         let seconds = (budget - 0.5 * f64::from(rewrites)).max(0.5);
-                        text = self.rewrite(&analysis, i, seconds)?;
+                        match self.rewrite(&analysis, i, seconds) {
+                            Ok(shorter) => text = shorter,
+                            Err(Stop::Cancelled) => return Err(Stop::Cancelled),
+                            Err(why) => {
+                                // The line as it is beats no video: a person
+                                // looks at it instead.
+                                log::warn!("rewriting segment {i} failed: {why:?}");
+                                out.review
+                                    .push(format!("{} line does not fit", mmss(seg.start)));
+                                break review_start(&slot, spoken, prev_end, next, duration);
+                            }
+                        }
                         (speed, stretched, tries) = (1.0, false, 0);
                         samples = self.speak(&text, &voice, speed)?;
                     }
                     Decision::NeedsReview(why) => {
                         out.review.push(why);
-                        break slot.start;
+                        break review_start(&slot, spoken, prev_end, next, duration);
                     }
                 }
             };
+            prev_end = start + samples.len() as f64 / f64::from(elevenlabs::SAMPLE_RATE);
             let file = format!("vo/{i}.wav");
             write_file(
                 &self.file(&file),
@@ -602,7 +617,10 @@ impl Job<'_> {
         let schema = script::schema();
         let mut reply = gemini.with_retries(|| gemini.generate_json(&prompt, &[], &schema))?;
         // Only the voice line is asked for; texts are not this call's.
-        reply["texts"] = serde_json::json!([]);
+        reply
+            .as_object_mut()
+            .ok_or("the rewrite reply is not an object".to_owned())?
+            .insert("texts".into(), serde_json::json!([]));
         // The one segment is segment 0 of `one`.
         let line = script::parse(reply, &one)?.voice.remove(0);
         log::info!("segment {seg} rewritten shorter");
@@ -660,6 +678,7 @@ impl Job<'_> {
             let media = import(api, &project, &self.batch.join(&line.file))?;
             add_clip(api, &project, &media, line.start)?;
         }
+        let mut duck_review = None;
         if !voices.lines.is_empty() {
             let duck = Request::ClipsAutoDuck {
                 path: project.clone(),
@@ -670,24 +689,27 @@ impl Job<'_> {
             };
             if let Err(e) = call(api, duck) {
                 log::warn!("the music was not ducked under the voice: {e}");
+                duck_review = Some("00:00 không giảm được nhạc nền".to_owned());
             }
         }
         self.tell(Step::Build, 0.4, "finding where the old text shows");
         let analysis = self.analysis()?;
         let script = self.script()?;
         let mut frames = FrameReader::open(&source, &info);
-        let mut review = Vec::new();
+        let mut review: Vec<String> = duck_review.into_iter().collect();
+        let cancel = &*self.env.cancel;
         let covers = covers_for(
             &analysis,
             &script,
             &info,
-            &mut |t| frames.as_mut().and_then(|f| f.frame(t)),
+            &mut |t| frame_unless_cancelled(&mut frames, cancel, t),
+            cancel,
             &mut review,
-        );
+        )?;
         self.tell(Step::Build, 0.8, "covering the old text");
         let clips = place_covers(&mut self.env.api, &project, &covers, (width, height))?;
-        write_json(&self.file("covers.json"), &CoverFile { covers, clips })?;
         save(&mut self.env.api, &project)?;
+        write_json(&self.file("covers.json"), &CoverFile { covers, clips })?;
         write_json(&self.file(Step::Build.file()), &ReviewFile { review })
     }
 
@@ -820,13 +842,23 @@ impl Job<'_> {
                             continue;
                         }
                         let words = words_for(&t, &analysis, &script);
+                        let neighbours = analysis
+                            .texts
+                            .iter()
+                            .filter(|n| !n.keep)
+                            .chain(leftovers.iter());
+                        let (lower, upper) = neighbour_bounds(&t, neighbours, info.duration);
+                        let cancel = &*self.env.cancel;
                         let (start, end, bg) = refine_text(
-                            &mut |s| frames.as_mut().and_then(|f| f.frame(s)),
+                            &mut |s| frame_unless_cancelled(&mut frames, cancel, s),
                             info.fps(),
                             &t,
-                            0.0,
-                            info.duration,
+                            lower,
+                            upper,
                         );
+                        if self.cancelled() {
+                            return Err(Stop::Cancelled);
+                        }
                         kept.covers.push(entry_of(&t, start, end, bg, words));
                     }
                 }
@@ -841,8 +873,8 @@ impl Job<'_> {
                 },
             )?;
             kept.clips = place_covers(api, &project, &kept.covers, size)?;
-            write_json(&covers_path, &kept)?;
             save(api, &project)?;
+            write_json(&covers_path, &kept)?;
         }
         let _ = std::fs::remove_file(&draft);
         write_json(&self.file(Step::Verify.file()), &ReviewFile { review })
@@ -943,6 +975,23 @@ impl Job<'_> {
     }
 }
 
+/// Where a line that does not fit, `spoken` seconds long, starts. It is
+/// never cut: it starts at its slot unless that runs it past `next` (the
+/// next line's start, or the video's end), then earlier, into the silence
+/// before it but not before `prev_end`; and if it still runs past
+/// `duration`, early enough to end with the video, over the line before
+/// if it must.
+fn review_start(slot: &Slot, spoken: f64, prev_end: f64, next: f64, duration: f64) -> f64 {
+    let mut start = slot.start;
+    if start + spoken > next {
+        start = (next - spoken).max(prev_end).min(slot.start);
+    }
+    if start + spoken > duration {
+        start = duration - spoken;
+    }
+    start.max(0.0)
+}
+
 /// A fraction a progress bar can show: NaN and infinities are 0.
 fn fraction_of(f: f32) -> f32 {
     if f.is_finite() {
@@ -1030,8 +1079,9 @@ fn output_size(width: u32, height: u32) -> (u32, u32) {
     if width == 0 || height == 0 {
         return (OUTPUT_WIDTH, 1920);
     }
-    let shape = f64::from(width) / f64::from(height);
-    if (shape - 9.0 / 16.0).abs() < 0.01 {
+    // Exactly 9:16, give or take a pixel of the source's own rounding:
+    // anything else keeps its shape, so nothing is ever letterboxed.
+    if (i64::from(width) * 16 - i64::from(height) * 9).abs() <= 16 {
         return (OUTPUT_WIDTH, 1920);
     }
     (
@@ -1067,8 +1117,15 @@ fn currency_review(analysis: &Analysis, script: &Script) -> Vec<String> {
             .map_or(0.0, |t| t.start);
         money.is_match(&l.text).then_some(at)
     });
+    // A price Gemini kept as it was is still on screen.
+    let kept = analysis
+        .texts
+        .iter()
+        .filter(|t| t.keep && money.is_match(&t.text_original))
+        .map(|t| t.start);
     voice
         .chain(texts)
+        .chain(kept)
         .map(|at| format!("{} giá tiền ngoại tệ", mmss(at)))
         .collect()
 }
@@ -1240,8 +1297,9 @@ fn covers_for(
     script: &Script,
     info: &SourceInfo,
     frames: &mut dyn FnMut(f64) -> Option<edges::Frame>,
+    cancel: &AtomicBool,
     review: &mut Vec<String>,
-) -> Vec<CoverEntry> {
+) -> Result<Vec<CoverEntry>, Stop> {
     let texts: Vec<(&ScreenText, &str)> = analysis
         .texts
         .iter()
@@ -1253,6 +1311,9 @@ fn covers_for(
         .collect();
     let mut covers = Vec::new();
     for &(t, words) in &texts {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Stop::Cancelled);
+        }
         if area(t.box_permille) > MAX_COVER_AREA {
             review.push(format!("{} chữ phủ quá nửa khung", mmss(t.start)));
             continue;
@@ -1261,7 +1322,23 @@ fn covers_for(
         let (start, end, bg) = refine_text(frames, info.fps(), t, lower, upper);
         covers.push(entry_of(t, start, end, bg, words.to_owned()));
     }
-    covers
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Stop::Cancelled);
+    }
+    Ok(covers)
+}
+
+/// The frame at `t`, or none once the job is cancelled, so the edge
+/// search ends at once.
+fn frame_unless_cancelled(
+    frames: &mut Option<FrameReader>,
+    cancel: &AtomicBool,
+    t: f64,
+) -> Option<edges::Frame> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    frames.as_mut()?.frame(t)
 }
 
 /// The limits [`edges::refine`] may not cross for `t`: the end of the
@@ -1403,7 +1480,7 @@ fn shorten(samples: &[f32], ratio: f64) -> Vec<f32> {
         source,
         Some(samples.len() as u64),
     );
-    let mut out = vec![0.0; (samples.len() as f64 * ratio).round() as usize];
+    let mut out = vec![0.0; (samples.len() as f64 * ratio).floor() as usize];
     stretch.render(&mut out);
     out
 }
@@ -1943,5 +2020,87 @@ mod tests {
             other => panic!("expected Failed, got {other:?}"),
         }
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_line_that_does_not_fit_never_runs_past_the_video() {
+        let slot = |start, end| Slot {
+            start,
+            end,
+            room_after: 0.0,
+        };
+        // The last line, 4 s from 8 s in a 10 s video: back into the
+        // silence after the line before (ends at 5 s).
+        assert_eq!(review_start(&slot(8.0, 9.0), 4.0, 5.0, 10.0, 10.0), 6.0);
+        // Too long even for that silence: over the line before, ending
+        // with the video.
+        assert_eq!(review_start(&slot(8.0, 9.0), 7.0, 5.0, 10.0, 10.0), 3.0);
+        // A middle line keeps clear of the next as far as the one before
+        // allows, and may then run on into it.
+        assert_eq!(review_start(&slot(4.0, 5.0), 3.0, 2.0, 6.0, 20.0), 3.0);
+        assert_eq!(review_start(&slot(4.0, 5.0), 5.0, 2.0, 6.0, 20.0), 2.0);
+        // Longer than the video: from its start.
+        assert_eq!(review_start(&slot(1.0, 2.0), 12.0, 0.0, 10.0, 10.0), 0.0);
+        for (start, spoken, prev) in [(8.0, 4.0, 5.0), (9.5, 2.0, 9.0), (0.0, 9.9, 0.0)] {
+            let at = review_start(&slot(start, start + 0.5), spoken, prev, 10.0, 10.0);
+            assert!(at + spoken <= 10.0 + 1e-9, "{start} {spoken}: {at}");
+        }
+    }
+
+    #[test]
+    fn a_stretched_line_is_never_longer_than_asked() {
+        assert_eq!(shorten(&vec![0.0; 1001], 0.5).len(), 500);
+    }
+
+    #[test]
+    fn a_kept_foreign_price_is_still_flagged() {
+        let mut a = analysis();
+        let mut price = text("t1", 61.0, 63.0, [100, 700, 800, 80]);
+        price.text_original = "29 900₮".into();
+        price.keep = true;
+        a.texts.push(price);
+        let s = Script {
+            voice: vec![VoiceLine {
+                seg: 0,
+                text: "Order na".into(),
+            }],
+            texts: Vec::new(),
+        };
+        assert_eq!(currency_review(&a, &s), ["01:01 giá tiền ngoại tệ"]);
+    }
+
+    #[test]
+    fn almost_9_16_keeps_its_own_shape() {
+        assert_eq!(output_size(1080, 1918), (1080, 1918));
+        assert_eq!(output_size(1080, 1920), (1080, 1920));
+        assert_eq!(output_size(608, 1080), (1080, 1920));
+        assert_eq!(output_size(720, 1300), (1080, 1950));
+    }
+
+    #[test]
+    fn the_cover_scan_stops_on_cancel() {
+        let mut a = analysis();
+        a.texts.push(text("t1", 1.0, 2.0, [100, 700, 800, 80]));
+        let s = Script {
+            voice: Vec::new(),
+            texts: vec![crate::script::TextLine {
+                id: "t1".into(),
+                text: "Hi".into(),
+            }],
+        };
+        let info = SourceInfo {
+            width: 720,
+            height: 1280,
+            rate_num: 30,
+            rate_den: 1,
+            duration: 10.0,
+        };
+        let cancel = AtomicBool::new(true);
+        let mut review = Vec::new();
+        let got = covers_for(&a, &s, &info, &mut |_| None, &cancel, &mut review);
+        assert!(matches!(got, Err(Stop::Cancelled)), "{got:?}");
+        cancel.store(false, Ordering::Relaxed);
+        let got = covers_for(&a, &s, &info, &mut |_| None, &cancel, &mut review).unwrap();
+        assert_eq!(got.len(), 1);
     }
 }

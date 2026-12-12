@@ -439,7 +439,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let prog = fake(
             dir.path(),
-            "@echo off\r\necho partial> \"%~8\"\r\nping -n 30 127.0.0.1 >nul\r\n",
+            "@echo off\r\necho partial> \"%~8\"\r\n\"%SystemRoot%\\System32\\ping.exe\" -n 30 127.0.0.1 >nul\r\n",
             "#!/bin/sh\necho partial > \"$8\"\nsleep 30\n",
         );
         let out = dir.path().join("v.mp4");

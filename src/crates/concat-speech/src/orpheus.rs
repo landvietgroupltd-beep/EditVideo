@@ -47,8 +47,11 @@ pub const VOICES: &[(i32, &str, &str)] = &[(3400, "mm_bataa", "Bataa")];
 
 /// Prompt and answer marks (the demo's): start and end of the human turn,
 /// end of text, start and end of speech.
+#[cfg_attr(not(feature = "orpheus"), allow(dead_code))]
 const START_OF_HUMAN: i64 = 128_259;
+#[cfg_attr(not(feature = "orpheus"), allow(dead_code))]
 const END_OF_TEXT: i64 = 128_009;
+#[cfg_attr(not(feature = "orpheus"), allow(dead_code))]
 const END_OF_HUMAN: i64 = 128_260;
 const START_OF_SPEECH: i64 = 128_257;
 const END_OF_SPEECH: i64 = 128_258;
@@ -58,6 +61,7 @@ const AUDIO_BASE: i64 = 128_266;
 const CODEBOOK: i64 = 4096;
 
 /// Silence between sentences.
+#[cfg_attr(not(feature = "orpheus"), allow(dead_code))]
 const GAP_SECONDS: f32 = 0.2;
 
 /// One file of the folder.
