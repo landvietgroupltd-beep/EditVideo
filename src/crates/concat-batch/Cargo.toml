@@ -12,6 +12,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 log = "0.4"
 ureq = "2"
+# The cover boxes are text clips: the commands that place them, and the
+# painter that says whether their words fit.
+concat-project.workspace = true
+concat-text.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

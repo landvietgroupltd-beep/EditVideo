@@ -5,7 +5,9 @@
 //! script, and the prompts behind them.
 
 pub mod analysis;
+pub mod cover;
 pub mod download;
+pub mod edges;
 pub mod fit;
 pub mod gemini;
 pub mod job;

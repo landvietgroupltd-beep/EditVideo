@@ -1319,6 +1319,8 @@ dependencies = [
 name = "concat-batch"
 version = "0.2.12"
 dependencies = [
+ "concat-project",
+ "concat-text",
  "log",
  "serde",
  "serde_json",
