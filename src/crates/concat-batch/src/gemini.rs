@@ -158,21 +158,37 @@ impl Client {
                 ));
             }
             std::thread::sleep(self.poll_interval);
-            let now: Value = self
-                .get(&format!("{}/v1beta/{name}", self.endpoint))
-                .call()
-                .map_err(failure)?
-                .into_string()
-                .map_err(|e| e.to_string())
-                .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
-                .map_err(|e| GeminiError::Retryable(format!("bad file reply: {e}")))?;
-            state = now["state"].as_str().unwrap_or("").to_owned();
+            let now = self.poll_file(&name)?;
+            state = now["state"].as_str().unwrap_or("ACTIVE").to_owned();
         }
         Ok(FileRef {
             name,
             uri,
             mime: mime.to_owned(),
         })
+    }
+
+    /// One check of an uploaded file, retried up to 3 times on a
+    /// temporary failure.
+    fn poll_file(&self, name: &str) -> Result<Value, GeminiError> {
+        let url = format!("{}/v1beta/{name}", self.endpoint);
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let got = self.get(&url).call().map_err(failure).and_then(|r| {
+                r.into_string()
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+                    .map_err(|e| GeminiError::Retryable(format!("bad file reply: {e}")))
+            });
+            match got {
+                Err(GeminiError::Retryable(m)) if tries < 3 => {
+                    log::warn!("checking the uploaded file failed ({m}); trying again");
+                    std::thread::sleep(self.poll_interval);
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Ask the model and parse its reply as JSON shaped by `schema`.
@@ -301,12 +317,21 @@ fn text_of(info: &Value, key: &str) -> Result<String, GeminiError> {
 fn failure(error: ureq::Error) -> GeminiError {
     match error {
         ureq::Error::Status(code, response) => {
-            let said = response
+            let error = response
                 .into_string()
                 .ok()
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
-                .unwrap_or_default();
+                .map(|v| v["error"].clone())
+                .unwrap_or(Value::Null);
+            let said = error["message"].as_str().unwrap_or_default().to_owned();
+            // Google answers a bad key with 400 INVALID_ARGUMENT.
+            let bad_key = code == 400
+                && (said.contains("API key not valid")
+                    || error["details"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|d| d["reason"] == "API_KEY_INVALID"));
             let text = if said.is_empty() {
                 format!("status {code}")
             } else {
@@ -314,6 +339,7 @@ fn failure(error: ureq::Error) -> GeminiError {
             };
             match code {
                 401 | 403 => GeminiError::Key(text),
+                400 if bad_key => GeminiError::Key(text),
                 429 => GeminiError::Quota(text),
                 500..=599 => GeminiError::Retryable(text),
                 _ => GeminiError::Other(format!("{text} (status {code})")),
@@ -540,6 +566,45 @@ mod tests {
         );
         assert!(!format!("{err:?}").contains("SECRET"));
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn status_400_bad_key_is_key_and_not_retried() {
+        let (listener, base) = bind();
+        let server = stand_in(
+            listener,
+            vec![reply(
+                400,
+                r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#,
+            )],
+        );
+        let c = client(&base);
+        let err = c.with_retries(|| c.generate_text("p", &[])).unwrap_err();
+        assert!(matches!(&err, GeminiError::Key(_)), "{err:?}");
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn poll_survives_a_5xx_and_a_missing_state() {
+        let (listener, base) = bind();
+        let start = (
+            200,
+            vec![("X-Goog-Upload-URL".into(), format!("{base}/up"))],
+            String::new(),
+        );
+        let info = r#"{"file":{"name":"files/z","uri":"u","state":"PROCESSING"}}"#;
+        let server = stand_in(
+            listener,
+            vec![start, reply(200, info), reply(503, "{}"), reply(200, "{}")],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.mp4");
+        std::fs::write(&path, b"1").unwrap();
+        let file = client(&base)
+            .upload(&path, "video/mp4", &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(file.uri, "u");
+        assert_eq!(server.join().unwrap().len(), 4);
     }
 
     #[test]
