@@ -149,7 +149,8 @@ mod tests {
 
     fn analysis() -> Analysis {
         let text = |b: [i64; 4], keep: bool| {
-            json!({"start": 1.0, "end": 3.0, "box_permille": b, "bg_color": "#ffffff",
+            let b2d = [b[1], b[0], b[1] + b[3], b[0] + b[2]];
+            json!({"start": 1.0, "end": 3.0, "box_2d": b2d, "bg_color": "#ffffff",
                    "text_color": "#000000", "text_original": "a", "kind": "caption", "keep": keep})
         };
         crate::analysis::parse(

@@ -14,7 +14,7 @@ What the video says and shows:
 ## How to write it
 - First line: a hook that makes people stop scrolling, about the problem the product solves or the main offer. Short.
 - Then a few short lines: what the product is and its key benefits, taken from the video only.
-- The offers, exactly as given above: same numbers, same conditions. Do not invent discounts, prices, deadlines, stock levels or freebies.
+- The offers, exactly as given above: same numbers, same conditions, unless the policy section below forbids them. Do not invent discounts, prices, deadlines, stock levels or freebies.
 - How to order: tell people to send a message, comment, or tap the order button, as fits the video. Mention cash on delivery or free delivery only if the video offers it.
 - A clear call to action at the end (for example "Order now!").
 - Finish with 3 to 6 relevant hashtags on the last line.
@@ -26,7 +26,7 @@ What the video says and shows:
 - Never address the reader's body, appearance, health condition or other personal attributes (no "Are you overweight?", "Your wrinkles", "Do you have diabetes?"). Speak about the product, not about what is wrong with the reader.
 - No misleading, exaggerated or unverifiable claims, no fake urgency or fake scarcity, no claims that the product is approved or endorsed by anyone unless the video says so.
 - No shocking, sensational or fear-based wording.
-If the video itself makes a claim that breaks these rules, leave that claim out of the post or rephrase it in general, compliant terms.
+These policy rules override everything else in this brief, including "offers exactly as given": if an offer, guarantee, urgency line or claim from the video breaks them, leave it out of the post or soften it into general, compliant terms.
 
 ## Output
 Plain text only: the post exactly as it should be pasted into Facebook. No title, no explanation, no Markdown, no quotation marks around it.

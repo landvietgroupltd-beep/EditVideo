@@ -31,7 +31,7 @@ Make one entry per continuous appearance of one block of text at one position:
 
 For each entry:
 - `start`, `end`: the first and last second the text is fully visible, as decimals, as accurately as you can.
-- `box_permille`: `[x, y, w, h]` as whole numbers from 0 to 1000, measured as thousandths of the frame width (x, w) and frame height (y, h), origin at the TOP-LEFT corner. The box must tightly enclose all the letters of the block, including any outline or shadow, but nothing more. If the text sits on a solid shape (a bar, a bubble, a sticker), the box is the box around the LETTERS, not the whole shape. Example: a caption across the middle of the lower third of a vertical video might be `[100, 700, 800, 80]`.
+- `box_2d`: `[ymin, xmin, ymax, xmax]` as whole numbers from 0 to 1000, measured as thousandths of the frame height (y) and frame width (x), origin at the TOP-LEFT corner. The box must tightly enclose all the letters of the block, including any outline or shadow, but nothing more. If the text sits on a solid shape (a bar, a bubble, a sticker), the box is the box around the LETTERS, not the whole shape. Example: a caption across the middle of the lower third of a vertical video might be `[700, 100, 780, 900]`.
 - `bg_color`: the solid colour directly behind the letters as `#rrggbb` (lowercase hex). If the text sits on a solid shape, that shape's colour. If it sits on top of the picture, the dominant colour of the picture right around the letters.
 - `text_color`: the colour of the letters as `#rrggbb`.
 - `text_original`: the text exactly as shown, in its original language and script, line breaks replaced by a single space.
@@ -43,7 +43,7 @@ For each entry:
 - `keep`: `true` when the text must be left exactly as it is, otherwise `false`. Set `keep` to `true` for:
   - text that is already entirely in {{text_language}};
   - packaging (always `true` for kind `packaging`);
-  - text made only of digits and symbols with no words (for example "30%", "3+1", "100", "x2");
+  - text made only of digits and symbols with no words (for example "30%", "3+1", "100", "x2"), unless it carries a currency sign or code (₮, MNT, $, USD, ₱, PHP, or any other);
   - text that is blurred, pixelated or otherwise already unreadable in the video.
   Everything else is `false`. In particular, a price or amount with a currency sign or code (for example "50000₮", "MNT 25,000") is `keep: false`, kind `number`, so the amount is carried into the new script.
 

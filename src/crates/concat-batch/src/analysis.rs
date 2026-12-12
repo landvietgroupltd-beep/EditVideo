@@ -13,6 +13,10 @@ use serde_json::{Value, json};
 /// are noise, not text a viewer can read.
 const MIN_BOX_AREA: u32 = 1_000;
 
+/// A text Gemini gives less time than this is widened to it, around its
+/// middle.
+const TEXT_MIN_SECONDS: f64 = 1.0;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 /// Gemini's reading of one video.
 pub struct Analysis {
@@ -98,7 +102,7 @@ struct RawAnalysis {
 struct RawText {
     start: f64,
     end: f64,
-    box_permille: [i64; 4],
+    box_2d: [i64; 4],
     #[serde(default)]
     bg_color: String,
     #[serde(default)]
@@ -116,9 +120,9 @@ fn text_schema() -> Value {
         "properties": {
             "start": {"type": "NUMBER", "description": "First second the text is visible."},
             "end": {"type": "NUMBER", "description": "Last second the text is visible."},
-            "box_permille": {
+            "box_2d": {
                 "type": "ARRAY",
-                "description": "[x, y, w, h] of a tight box around the text, each 0..1000 of the frame width or height, origin top-left.",
+                "description": "[ymin, xmin, ymax, xmax] of a tight box around the text, each 0..1000 of the frame height (y) or width (x), origin top-left.",
                 "items": {"type": "INTEGER"},
                 "minItems": 4,
                 "maxItems": 4
@@ -129,8 +133,8 @@ fn text_schema() -> Value {
             "kind": {"type": "STRING", "enum": ["caption", "graphic", "packaging", "number"]},
             "keep": {"type": "BOOLEAN", "description": "True when the text must be left as it is."}
         },
-        "required": ["start", "end", "box_permille", "bg_color", "text_color", "text_original", "kind", "keep"],
-        "propertyOrdering": ["start", "end", "box_permille", "bg_color", "text_color", "text_original", "kind", "keep"]
+        "required": ["start", "end", "box_2d", "bg_color", "text_color", "text_original", "kind", "keep"],
+        "propertyOrdering": ["start", "end", "box_2d", "bg_color", "text_color", "text_original", "kind", "keep"]
     })
 }
 
@@ -197,18 +201,37 @@ pub fn parse(v: Value, duration: f64) -> Result<Analysis, String> {
         }
         voice.push(seg);
     }
+    voice.sort_by(|a, b| a.start.total_cmp(&b.start));
+    for pair in voice.windows(2) {
+        if pair[1].start < pair[0].end {
+            log::warn!(
+                "voice segments {:.2}..{:.2} and {:.2}..{:.2} overlap",
+                pair[0].start,
+                pair[0].end,
+                pair[1].start,
+                pair[1].end
+            );
+        }
+    }
 
     let mut texts = Vec::with_capacity(raw.texts.len());
     for t in raw.texts {
-        let (start, end) = (clamp_t(t.start), clamp_t(t.end));
-        if end <= start {
-            log::warn!(
-                "dropping text {:?} at {start:.2}..{end:.2}: it has no length",
+        // Gemini samples about one frame a second, so a text it saw in one
+        // frame comes back with no length. Its times are only seeds for the
+        // frame search, and a missed text is the worst failure: widen, never
+        // drop.
+        let (mut start, mut end) = (t.start.min(t.end), t.start.max(t.end));
+        if end - start < TEXT_MIN_SECONDS {
+            log::info!(
+                "widening text {:?} at {start:.2}..{end:.2} to a second",
                 t.text_original
             );
-            continue;
+            let mid = (start + end) / 2.0;
+            start = mid - TEXT_MIN_SECONDS / 2.0;
+            end = mid + TEXT_MIN_SECONDS / 2.0;
         }
-        let b = clamp_box(t.box_permille);
+        let (start, end) = (clamp_t(start), clamp_t(end));
+        let b = box_from_2d(t.box_2d);
         if u32::from(b[2]) * u32::from(b[3]) < MIN_BOX_AREA {
             log::warn!(
                 "dropping text {:?} at {start:.2}: box {b:?} is too small",
@@ -239,12 +262,13 @@ pub fn parse(v: Value, duration: f64) -> Result<Analysis, String> {
     })
 }
 
-/// Clamps `[x, y, w, h]` into 0..=1000 and trims the size so the box ends
-/// inside the frame.
-fn clamp_box(b: [i64; 4]) -> [u16; 4] {
+/// Turns Gemini's `[ymin, xmin, ymax, xmax]` into `[x, y, w, h]`, clamped
+/// into 0..=1000; reversed edges are swapped.
+fn box_from_2d(b: [i64; 4]) -> [u16; 4] {
     let c = |n: i64| n.clamp(0, 1000) as u16;
-    let (x, y) = (c(b[0]), c(b[1]));
-    [x, y, c(b[2]).min(1000 - x), c(b[3]).min(1000 - y)]
+    let (y0, y1) = (c(b[0]).min(c(b[2])), c(b[0]).max(c(b[2])));
+    let (x0, x1) = (c(b[1]).min(c(b[3])), c(b[1]).max(c(b[3])));
+    [x0, y0, x1 - x0, y1 - y0]
 }
 
 #[cfg(test)]
@@ -252,8 +276,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A text entry with `b` given as `[x, y, w, h]`.
     fn text(b: [i64; 4], kind: &str, keep: bool) -> Value {
-        json!({"start": 1.0, "end": 3.0, "box_permille": b, "bg_color": "#ffffff",
+        timed(1.0, 3.0, b, kind, keep)
+    }
+
+    fn timed(start: f64, end: f64, b: [i64; 4], kind: &str, keep: bool) -> Value {
+        let b2d = [b[1], b[0], b[1] + b[3], b[0] + b[2]];
+        json!({"start": start, "end": end, "box_2d": b2d, "bg_color": "#ffffff",
                "text_color": "#000000", "text_original": "Сайн", "kind": kind, "keep": keep})
     }
 
@@ -262,7 +292,7 @@ mod tests {
         let v = json!({"language_source": "Mongolian", "product": "X", "offers": [],
             "voice": [], "texts": [text([1200, -5, 10, 10], "caption", false),
                                    text([100, 700, 800, 80], "caption", false)]});
-        assert_eq!(clamp_box([1200, -5, 10, 10])[..2], [1000, 0]);
+        assert_eq!(box_from_2d([-5, 1200, 5, 1210])[..2], [1000, 0]);
         let a = parse(v, 10.0).unwrap();
         assert_eq!(a.texts.len(), 1);
         assert_eq!(a.texts[0].id, "t1");
@@ -288,5 +318,32 @@ mod tests {
         assert_eq!(a.voice.len(), 2);
         assert_eq!((a.voice[0].start, a.voice[1].end), (0.0, 10.0));
         assert!(a.language_source.is_empty());
+    }
+
+    #[test]
+    fn voice_is_sorted_by_start() {
+        let v = json!({"voice": [
+                {"start": 4.0, "end": 5.0, "text_original": "b", "meaning": "b"},
+                {"start": 1.0, "end": 2.0, "text_original": "a", "meaning": "a"}]});
+        let a = parse(v, 10.0).unwrap();
+        assert_eq!(a.voice[0].text_original, "a");
+    }
+
+    #[test]
+    fn zero_length_text_is_widened_not_dropped() {
+        let b = [100, 700, 800, 80];
+        let v = json!({"texts": [timed(4.0, 4.0, b, "caption", false),
+                                 timed(6.0, 5.0, b, "caption", false),
+                                 timed(0.0, 0.0, b, "caption", false)]});
+        let a = parse(v, 10.0).unwrap();
+        let times: Vec<_> = a.texts.iter().map(|t| (t.start, t.end)).collect();
+        assert_eq!(times, [(3.5, 4.5), (5.0, 6.0), (0.0, 0.5)]);
+    }
+
+    #[test]
+    fn box_2d_converts_to_xywh() {
+        assert_eq!(box_from_2d([700, 100, 780, 900]), [100, 700, 800, 80]);
+        assert_eq!(box_from_2d([780, 900, 700, 100]), [100, 700, 800, 80]);
+        assert_eq!(box_from_2d([-20, -10, 1100, 1200]), [0, 0, 1000, 1000]);
     }
 }
