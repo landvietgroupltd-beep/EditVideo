@@ -38,36 +38,50 @@ const URL_KEYS: [&str; 4] = [
 pub fn video_urls_in_source(html: &str) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
     for key in URL_KEYS {
-        let needle = format!("\"{key}\":\"");
-        let mut from = 0;
-        while let Some(at) = html[from..].find(&needle) {
-            let start = from + at + needle.len();
-            from = start;
-            let Some(len) = string_end(&html[start..]) else {
-                continue;
-            };
-            let Ok(url) =
-                serde_json::from_str::<String>(&format!("\"{}\"", &html[start..start + len]))
-            else {
-                continue;
-            };
-            if url.starts_with("http") && !urls.contains(&url) {
-                urls.push(url);
+        // The JSON as a script tag holds it, then the same JSON as a string
+        // inside other JSON (view-source pages), where every quote and
+        // backslash is escaped once more.
+        for (needle, depth) in [
+            (format!("\"{key}\":\""), 1),
+            (format!("\\\"{key}\\\":\\\""), 2),
+        ] {
+            let mut from = 0;
+            while let Some(at) = html[from..].find(&needle) {
+                let start = from + at + needle.len();
+                from = start;
+                let Some(len) = string_end(&html[start..], depth) else {
+                    continue;
+                };
+                let Some(url) = unescape(&html[start..start + len], depth) else {
+                    continue;
+                };
+                if url.starts_with("http") && !urls.contains(&url) {
+                    urls.push(url);
+                }
             }
         }
     }
     urls
 }
 
-/// The length of a JSON string's body, up to its closing quote.
-fn string_end(rest: &str) -> Option<usize> {
-    let mut escaped = false;
+/// JSON-decode a string body `depth` times.
+fn unescape(body: &str, depth: u8) -> Option<String> {
+    let mut text = body.to_owned();
+    for _ in 0..depth {
+        text = serde_json::from_str::<String>(&format!("\"{text}\"")).ok()?;
+    }
+    Some(text)
+}
+
+/// The length of a JSON string's body, up to its closing quote: a bare
+/// `"` at depth 1, a `\"` at depth 2.
+fn string_end(rest: &str, depth: u8) -> Option<usize> {
+    let mut run = 0usize;
     for (i, c) in rest.char_indices() {
         match c {
-            _ if escaped => escaped = false,
-            '\\' => escaped = true,
-            '"' => return Some(i),
-            _ => {}
+            '\\' => run += 1,
+            '"' if run == usize::from(depth - 1) => return Some(i - run),
+            _ => run = 0,
         }
     }
     None
@@ -141,7 +155,7 @@ fn needs_source(text: &str) -> bool {
 }
 
 /// Run yt-dlp on `link`, writing `out` by way of `out.part`. `progress`
-/// gets the percentage as yt-dlp reports it. Cancelling kills yt-dlp and
+/// gets the fraction done, 0 to 1, as yt-dlp reports it. Cancelling kills yt-dlp and
 /// removes what it had written.
 pub fn ytdlp(
     program: &Path,
@@ -172,22 +186,11 @@ pub fn ytdlp(
         .map_err(|e| DownloadError::Other(format!("could not start yt-dlp: {e}")))?;
 
     let (tx, rx) = mpsc::channel::<String>();
-    let mut readers = Vec::new();
     if let Some(stdout) = child.stdout.take() {
-        let tx = tx.clone();
-        readers.push(std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let _ = tx.send(line);
-            }
-        }));
+        spawn_reader(stdout, tx.clone());
     }
     if let Some(stderr) = child.stderr.take() {
-        let tx = tx.clone();
-        readers.push(std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let _ = tx.send(line);
-            }
-        }));
+        spawn_reader(stderr, tx.clone());
     }
     drop(tx);
 
@@ -195,14 +198,11 @@ pub fn ytdlp(
     let mut tail: Vec<String> = Vec::new();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            cleanup(&part);
-            return Err(DownloadError::Cancelled);
+            return Err(stop(&mut child, &part));
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => match percent_in(&line) {
-                Some(p) => progress(p),
+                Some(p) => progress(p / 100.0),
                 None => {
                     tail.push(line);
                     if tail.len() > 20 {
@@ -214,12 +214,18 @@ pub fn ytdlp(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    for reader in readers {
-        let _ = reader.join();
-    }
-    let status = child
-        .wait()
-        .map_err(|e| DownloadError::Other(format!("yt-dlp: {e}")))?;
+    // Both pipes are closed, so yt-dlp is ending; still wait with an eye on
+    // the cancel flag in case it left a child holding them or lingers.
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(stop(&mut child, &part));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(DownloadError::Other(format!("yt-dlp: {e}"))),
+        }
+    };
     if !status.success() {
         cleanup(&part);
         let text = tail.join("\n");
@@ -230,27 +236,66 @@ pub fn ytdlp(
             DownloadError::Other(text)
         });
     }
-    // yt-dlp merges into an `.mp4` of its own naming when the template's
-    // extension is not one it knows, so look for that too.
-    let mut merged = part.as_os_str().to_owned();
-    merged.push(".mp4");
-    let found = [part.clone(), PathBuf::from(merged)]
-        .into_iter()
-        .find(|p| p.is_file());
-    let Some(found) = found else {
+    // yt-dlp may name the merged file after the `.part` name with an
+    // extension of its own, so take what it left under that name.
+    let Some(found) = leftovers(&part).into_iter().max_by_key(|(_, size)| *size) else {
         return Err(DownloadError::Other(
             "yt-dlp finished but wrote no file".into(),
         ));
     };
-    std::fs::rename(&found, out)
-        .map_err(|e| DownloadError::Other(format!("could not save {}: {e}", out.display())))
+    let result = std::fs::rename(&found.0, out)
+        .map_err(|e| DownloadError::Other(format!("could not save {}: {e}", out.display())));
+    cleanup(&part);
+    result
+}
+
+/// Read `pipe` to its end a line at a time, whatever bytes it holds, and
+/// send each line over `tx`. Draining to the end keeps yt-dlp from blocking
+/// on a full pipe.
+fn spawn_reader(pipe: impl Read + Send + 'static, tx: mpsc::Sender<String>) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&raw);
+                    let _ = tx.send(line.trim_end_matches(['\r', '\n']).to_owned());
+                }
+            }
+        }
+    });
+}
+
+/// Kill yt-dlp, remove what it wrote, and say it was cancelled.
+fn stop(child: &mut std::process::Child, part: &Path) -> DownloadError {
+    let _ = child.kill();
+    let _ = child.wait();
+    cleanup(part);
+    DownloadError::Cancelled
+}
+
+/// The files in `part`'s folder whose names start with `part`'s, with their
+/// sizes: the file itself, or yt-dlp's own `.mp4` rename of it.
+fn leftovers(part: &Path) -> Vec<(PathBuf, u64)> {
+    let (Some(dir), Some(stem)) = (part.parent(), part.file_name().and_then(|n| n.to_str())) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(stem))
+        .filter_map(|e| Some((e.path(), e.metadata().ok().filter(|m| m.is_file())?.len())))
+        .collect()
 }
 
 /// Remove what a failed or cancelled yt-dlp left.
 fn cleanup(part: &Path) {
-    let mut merged = part.as_os_str().to_owned();
-    merged.push(".mp4");
-    for p in [part.to_path_buf(), PathBuf::from(merged)] {
+    for (p, _) in leftovers(part) {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -305,10 +350,15 @@ mod tests {
     #[test]
     fn hd_url_found_first() {
         let urls = video_urls_in_source(REEL);
-        assert_eq!(urls.len(), 2, "hd and sd, each once: {urls:?}");
+        assert_eq!(urls.len(), 3, "hd, escaped-in-string hd and sd: {urls:?}");
         assert!(urls[0].starts_with("https://video.xx.fbcdn.net/"));
         assert!(urls[0].contains("100000004_"), "hd first: {}", urls[0]);
-        assert!(urls[1].contains("100000001_"), "sd second: {}", urls[1]);
+        assert!(
+            urls[1].contains("100000007_"),
+            "string-escaped hd: {}",
+            urls[1]
+        );
+        assert!(urls[2].contains("100000001_"), "sd last: {}", urls[2]);
         for u in &urls {
             assert!(!u.contains("\\/") && !u.contains("\\u"), "unescaped: {u}");
             assert!(u.contains("&ccb=1-7"), "\\u0026 became &: {u}");
@@ -318,6 +368,104 @@ mod tests {
     #[test]
     fn no_url_in_login_wall_source() {
         assert_eq!(video_urls_in_source(WALL), Vec::<String>::new());
+    }
+
+    /// A fake yt-dlp: `body` is its script, run with the real arguments
+    /// (`-o` path is the 8th, the link the 9th).
+    fn fake(dir: &Path, windows: &str, unix: &str) -> PathBuf {
+        let (name, script) = if cfg!(windows) {
+            ("yt-dlp.cmd", windows)
+        } else {
+            ("yt-dlp", unix)
+        };
+        let prog = dir.join(name);
+        std::fs::write(&prog, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        prog
+    }
+
+    fn leftover_names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn ytdlp_success_reports_progress_and_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        // Output with a line that is not UTF-8, before the last progress line.
+        std::fs::write(
+            dir.path().join("lines.bin"),
+            b"[download]  10.0% of 1MiB\n\xff\xfe not text\n[download]  42.0% of 1MiB\n",
+        )
+        .unwrap();
+        // yt-dlp names its merged file `<template>.mp4`.
+        let prog = fake(
+            dir.path(),
+            "@echo off\r\ntype \"%~dp0lines.bin\"\r\necho data> \"%~8.mp4\"\r\nexit /b 0\r\n",
+            "#!/bin/sh\ncat \"$(dirname \"$0\")/lines.bin\"\necho data > \"$8.mp4\"\nexit 0\n",
+        );
+        let out = dir.path().join("v.mp4");
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        ytdlp(
+            &prog,
+            "https://www.facebook.com/reel/1",
+            None,
+            &out,
+            &cancel,
+            &mut |p| seen.push(p),
+        )
+        .unwrap();
+        assert!(seen.contains(&0.42), "{seen:?}");
+        assert!(std::fs::read_to_string(&out).unwrap().starts_with("data"));
+        assert!(
+            !leftover_names(dir.path())
+                .iter()
+                .any(|n| n.contains(".part")),
+            "no .part left"
+        );
+    }
+
+    #[test]
+    fn ytdlp_cancel_stops_promptly_and_leaves_no_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let prog = fake(
+            dir.path(),
+            "@echo off\r\necho partial> \"%~8\"\r\nping -n 30 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\necho partial > \"$8\"\nsleep 30\n",
+        );
+        let out = dir.path().join("v.mp4");
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let r = ytdlp(
+            &prog,
+            "https://www.facebook.com/reel/1",
+            None,
+            &out,
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(r, Err(DownloadError::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!out.exists());
+        assert!(
+            !leftover_names(dir.path())
+                .iter()
+                .any(|n| n.ends_with(".part"))
+        );
     }
 
     #[test]
