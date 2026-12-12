@@ -5,7 +5,7 @@
 //! CLI (`agy`, on their Google AI Ultra plan), the Gemini API under their
 //! key, or the first with the second behind it for when its quota runs out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -164,6 +164,9 @@ pub struct AgyAi {
     workspace: PathBuf,
     /// Files and prompts made so far, for unique names.
     serial: u32,
+    /// The names this backend put in the workspace; anything else found
+    /// there after a run was written by the agent and is removed.
+    known: HashSet<String>,
     /// How long one answer may take before it is given up on.
     timeout: Duration,
 }
@@ -173,6 +176,8 @@ pub struct AgyAi {
 const INLINE_PROMPT: usize = 8000;
 /// What agy is told its own time limit is.
 const AGY_PRINT_TIMEOUT: &str = "600s";
+/// The longest `agy usage` may take.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often a running agy is checked for a cancel.
 const POLL: Duration = Duration::from_millis(200);
 
@@ -185,6 +190,7 @@ impl AgyAi {
             model,
             workspace,
             serial: 0,
+            known: HashSet::new(),
             timeout: Duration::from_secs(660),
         }
     }
@@ -192,6 +198,30 @@ impl AgyAi {
     fn next(&mut self) -> u32 {
         self.serial += 1;
         self.serial
+    }
+
+    /// Writes `bytes` as the workspace file `name`, read-only.
+    fn put(&mut self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let path = self.workspace.join(name);
+        std::fs::write(&path, bytes)?;
+        self.known.insert(name.to_owned());
+        set_readonly(&path, true)
+    }
+
+    /// Removes whatever the agent wrote into the workspace: it was told
+    /// to write nothing.
+    fn sweep(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.workspace) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if self.known.contains(&name) {
+                continue;
+            }
+            log::warn!("Antigravity wrote {name} in its workspace; removing it");
+            remove_all(&entry.path());
+        }
     }
 
     /// Runs agy once on `prompt`, with a schema file when asked for JSON,
@@ -217,7 +247,7 @@ impl AgyAi {
         ]);
         if let Some(schema) = schema {
             let file = format!("schema-{n}.json");
-            std::fs::write(self.workspace.join(&file), json_schema(schema).to_string())
+            self.put(&file, json_schema(schema).to_string().as_bytes())
                 .map_err(io)?;
             command.arg("--json-schema").arg(&file);
         }
@@ -229,7 +259,7 @@ impl AgyAi {
         ]);
         let print = if full.len() > INLINE_PROMPT || is_batch(&self.program) {
             let file = format!("prompt-{n}.md");
-            std::fs::write(self.workspace.join(&file), &full).map_err(io)?;
+            self.put(&file, full.as_bytes()).map_err(io)?;
             format!(
                 "Your full instructions are in the file {file} in the current folder. Read it and follow it exactly. Do not run shell commands and do not create, change or delete any file."
             )
@@ -237,16 +267,15 @@ impl AgyAi {
             full
         };
         command.arg(format!("--print={print}"));
-        let (status, stdout, stderr) =
-            run_captured(&mut command, cancel, self.timeout).map_err(|e| match e {
-                RunError::Cancelled => GeminiError::Other("cancelled".into()),
-                RunError::TimedOut => {
-                    GeminiError::Retryable("Antigravity took too long to answer".into())
-                }
-                RunError::Start(e) => {
-                    GeminiError::Other(format!("could not start Antigravity: {e}"))
-                }
-            })?;
+        let ran = run_captured(&mut command, cancel, self.timeout);
+        self.sweep();
+        let (status, stdout, stderr) = ran.map_err(|e| match e {
+            RunError::Cancelled => GeminiError::Other("cancelled".into()),
+            RunError::TimedOut => {
+                GeminiError::Retryable("Antigravity took too long to answer".into())
+            }
+            RunError::Start(e) => GeminiError::Other(format!("could not start Antigravity: {e}")),
+        })?;
         let ok = status;
         match envelope(&stdout) {
             Some(env) => {
@@ -284,10 +313,11 @@ impl Ai for AgyAi {
             None => format!("file{n}"),
         };
         let target = self.workspace.join(&name);
-        let _ = std::fs::remove_file(&target);
-        if std::fs::hard_link(path, &target).is_err() {
-            std::fs::copy(path, &target).map_err(io)?;
-        }
+        // A copy, not a link: nothing done to it reaches the job's own
+        // file. Read-only, as the agent is only to read it.
+        std::fs::copy(path, &target).map_err(io)?;
+        self.known.insert(name.clone());
+        set_readonly(&target, true).map_err(io)?;
         Ok(AiFile {
             source: path.to_owned(),
             mime: mime.to_owned(),
@@ -327,11 +357,10 @@ impl Ai for AgyAi {
     }
 
     fn finish(&mut self) {
-        if self.workspace.exists()
-            && let Err(e) = std::fs::remove_dir_all(&self.workspace)
-        {
-            log::warn!("could not remove {}: {e}", self.workspace.display());
+        if self.workspace.exists() {
+            remove_all(&self.workspace);
         }
+        self.known.clear();
     }
 
     fn resets(&self) -> Option<String> {
@@ -339,12 +368,14 @@ impl Ai for AgyAi {
     }
 }
 
-/// One backend, and a second for when the first runs out of quota. The
-/// switch lasts for the rest of the job.
+/// One backend, and a second for when the first runs out of quota or is
+/// not signed in. The switch lasts for the rest of the job.
 pub struct FallbackAi {
     primary: Box<dyn Ai>,
     secondary: Option<Box<dyn Ai>>,
     switched: bool,
+    /// Whether the switch was for the primary's quota (not its sign-in).
+    primary_out: bool,
     /// The secondary's copy of each file the primary made ready, by the
     /// primary's id.
     moved: HashMap<String, AiFile>,
@@ -357,26 +388,36 @@ impl FallbackAi {
             primary,
             secondary,
             switched: false,
+            primary_out: false,
             moved: HashMap::new(),
         }
     }
 
-    /// Moves to the secondary after the primary said `why`.
-    fn switch(&mut self, why: &str) -> Result<(), GeminiError> {
-        match &self.secondary {
-            Some(second) => {
+    /// Whether the primary's `error` hands the job to the secondary: it
+    /// is out of quota, or not signed in.
+    fn switches(error: &GeminiError) -> bool {
+        matches!(error, GeminiError::Quota(_) | GeminiError::Key(_))
+    }
+
+    /// Moves to the secondary after the primary failed with `error`, or
+    /// says why the job cannot go on when there is none.
+    fn switch(&mut self, error: GeminiError) -> Result<(), GeminiError> {
+        match (&self.secondary, error) {
+            (Some(second), error) => {
                 log::warn!(
-                    "{} is out of quota ({why}); using {} for the rest of the job",
+                    "{} cannot answer ({error}); using {} for the rest of the job",
                     self.primary.name(),
                     second.name()
                 );
                 self.switched = true;
+                self.primary_out = matches!(error, GeminiError::Quota(_));
                 Ok(())
             }
-            None => Err(GeminiError::Quota(out_of_quota(
+            (None, GeminiError::Quota(_)) => Err(GeminiError::Quota(out_of_quota(
                 "Antigravity",
                 self.primary.resets(),
             ))),
+            (None, other) => Err(other),
         }
     }
 
@@ -404,10 +445,11 @@ impl FallbackAi {
     /// The secondary's error, with its quota running out named as both.
     fn both(&self, error: GeminiError) -> GeminiError {
         match error {
-            GeminiError::Quota(_) => GeminiError::Quota(out_of_quota(
+            GeminiError::Quota(_) if self.primary_out => GeminiError::Quota(out_of_quota(
                 "Antigravity và API key",
                 self.primary.resets(),
             )),
+            GeminiError::Quota(_) => GeminiError::Quota(out_of_quota("API key", None)),
             other => other,
         }
     }
@@ -430,7 +472,7 @@ impl Ai for FallbackAi {
     ) -> Result<AiFile, GeminiError> {
         if !self.switched {
             match self.primary.prepare(path, mime, cancel) {
-                Err(GeminiError::Quota(why)) => self.switch(&why)?,
+                Err(e) if Self::switches(&e) => self.switch(e)?,
                 other => return other,
             }
         }
@@ -447,7 +489,7 @@ impl Ai for FallbackAi {
     ) -> Result<Value, GeminiError> {
         if !self.switched {
             match self.primary.generate_json(prompt, files, schema, cancel) {
-                Err(GeminiError::Quota(why)) => self.switch(&why)?,
+                Err(e) if Self::switches(&e) => self.switch(e)?,
                 other => return other,
             }
         }
@@ -466,7 +508,7 @@ impl Ai for FallbackAi {
     ) -> Result<String, GeminiError> {
         if !self.switched {
             match self.primary.generate_text(prompt, files, cancel) {
-                Err(GeminiError::Quota(why)) => self.switch(&why)?,
+                Err(e) if Self::switches(&e) => self.switch(e)?,
                 other => return other,
             }
         }
@@ -587,7 +629,8 @@ fn quota_of(program: &Path) -> Option<AgyQuota> {
     let mut command = Command::new(program);
     command.arg("usage");
     let never = AtomicBool::new(false);
-    let (_, stdout, _) = run_captured(&mut command, &never, Duration::from_secs(20)).ok()?;
+    // Only asked for the last message of a job; never held up long.
+    let (_, stdout, _) = run_captured(&mut command, &never, USAGE_TIMEOUT).ok()?;
     parse_usage(&stdout)
 }
 
@@ -629,6 +672,39 @@ pub fn parse_usage(text: &str) -> Option<AgyQuota> {
     (quota.weekly_pct.is_some() || quota.five_hour_pct.is_some()).then_some(quota)
 }
 
+/// Marks `path` read-only or writable.
+fn set_readonly(path: &Path, readonly: bool) -> std::io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    // Only ever undone on files this module made read-only itself, just
+    // before it deletes them.
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(readonly);
+    std::fs::set_permissions(path, permissions)
+}
+
+/// Deletes `path`, a file or a folder, read-only files included; a
+/// failure is logged.
+fn remove_all(path: &Path) {
+    fn writable(path: &Path) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                writable(&entry.path());
+            }
+        } else {
+            let _ = set_readonly(path, false);
+        }
+    }
+    writable(path);
+    let removed = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    if let Err(e) = removed {
+        log::warn!("could not remove {}: {e}", path.display());
+    }
+}
+
 /// Whether `program` is a Windows batch file (a `.cmd` shim), whose
 /// arguments cannot carry line breaks.
 fn is_batch(program: &Path) -> bool {
@@ -660,19 +736,23 @@ fn run_captured(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     no_window(command);
+    #[cfg(unix)]
+    {
+        // Its own process group, so a cancel ends what it started too.
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command.spawn().map_err(RunError::Start)?;
     let out = drain(child.stdout.take());
     let err = drain(child.stderr.take());
     let deadline = Instant::now() + timeout;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tree(&mut child);
             return Err(RunError::Cancelled);
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tree(&mut child);
             return Err(RunError::TimedOut);
         }
         match child.try_wait() {
@@ -688,6 +768,36 @@ fn run_captured(
         String::from_utf8_lossy(&bytes).into_owned()
     };
     Ok((status.success(), take(out), take(err)))
+}
+
+/// Ends `child` and every process it started (agy runs a language server;
+/// a `.cmd` shim runs agy), then reaps it.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let system = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let mut taskkill = Command::new(system.join("System32").join("taskkill.exe"));
+        taskkill
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        no_window(&mut taskkill);
+        let _ = taskkill.status();
+    }
+    #[cfg(unix)]
+    {
+        // The child leads its own group (see `run_captured`).
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Reads `pipe` to its end on a thread of its own, so a full pipe never
@@ -807,21 +917,25 @@ fn envelope(stdout: &str) -> Option<Value> {
 }
 
 /// The JSON object a successful run answered with: the envelope's
-/// `structured_output`, else its `response` read as JSON, else the last
-/// top-level object anywhere in `stdout`.
+/// `structured_output`, else its `response` read as JSON. Only when there
+/// is no envelope at all is the last top-level object in `stdout` taken.
+/// An envelope is never the answer.
 fn json_reply(stdout: &str) -> Option<Value> {
-    if let Some(env) = envelope(stdout) {
-        let structured = &env["structured_output"];
-        if structured.is_object() {
-            return Some(structured.clone());
+    match envelope(stdout) {
+        Some(env) => {
+            let structured = &env["structured_output"];
+            if structured.is_object() && !is_envelope_like(structured) {
+                return Some(structured.clone());
+            }
+            json_in(env["response"].as_str()?)
         }
-        if let Some(response) = env["response"].as_str()
-            && let Some(v) = json_in(response)
-        {
-            return Some(v);
-        }
+        None => json_in(stdout),
     }
-    json_in(stdout)
+}
+
+/// Whether `v` looks like agy's own envelope rather than an answer.
+fn is_envelope_like(v: &Value) -> bool {
+    v.get("status").is_some() && v.get("conversation_id").is_some()
 }
 
 /// `text` as a JSON object, fenced or not, else the last top-level object
@@ -833,7 +947,9 @@ fn json_in(text: &str) -> Option<Value> {
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(bare) {
+    if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(bare)
+        && !is_envelope_like(&v)
+    {
         return Some(v);
     }
     let mut last = None;
@@ -843,7 +959,9 @@ fn json_in(text: &str) -> Option<Value> {
         let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
         match stream.next() {
             Some(Ok(v @ Value::Object(_))) => {
-                last = Some(v);
+                if !is_envelope_like(&v) {
+                    last = Some(v);
+                }
                 at = start + stream.byte_offset();
             }
             _ => at = start + 1,
@@ -852,40 +970,57 @@ fn json_in(text: &str) -> Option<Value> {
     last
 }
 
-/// What an agy failure means, by its words.
+/// What an agy failure means, by its words: whole phrases, and status
+/// codes only as whole numbers.
 fn classify(text: &str) -> GeminiError {
     let lower = text.to_lowercase();
     let any = |words: &[&str]| words.iter().any(|w| lower.contains(w));
     let said: String = text.trim().chars().take(400).collect();
-    if any(&[
-        "not logged in",
-        "not signed in",
-        "log in",
-        "login",
-        "sign in",
-        "unauthenticated",
-        "unauthorized",
-        "credential",
-        "401",
-    ]) {
+    if has_number(&lower, "401")
+        || any(&[
+            "not logged in",
+            "not signed in",
+            "please log in",
+            "please login",
+            "please sign in",
+            "sign in to",
+            "unauthenticated",
+            "login required",
+            "agy login",
+        ])
+    {
         GeminiError::Key(AGY_LOGIN.to_owned())
-    } else if any(&["timeout", "timed out", "deadline exceeded"]) {
-        GeminiError::Other(format!("Antigravity: {said}"))
-    } else if any(&[
-        "quota",
-        "exhausted",
-        "429",
-        "rate limit",
-        "rate-limit",
-        "rate_limit",
-        "ratelimit",
-        "too many requests",
-        "limit",
-    ]) {
+    } else if has_number(&lower, "429")
+        || any(&[
+            "quota",
+            "rate limit",
+            "rate-limit",
+            "rate_limit",
+            "ratelimit",
+            "limit reached",
+            "weekly limit",
+            "five hour limit",
+            "5 hour limit",
+            "usage limit",
+            "resource_exhausted",
+            "resource exhausted",
+            "too many requests",
+        ])
+    {
         GeminiError::Quota(format!("Antigravity: {said}"))
     } else {
         GeminiError::Other(format!("Antigravity: {said}"))
     }
+}
+
+/// Whether `number` stands in `text` as a whole number, not inside a
+/// longer one.
+fn has_number(text: &str, number: &str) -> bool {
+    text.match_indices(number).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + number.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+    })
 }
 
 #[cfg(test)]
@@ -912,17 +1047,18 @@ mod tests {
         prog
     }
 
-    /// A fake agy that prints `reply.txt` beside it, keeps its arguments
-    /// and working folder in `args.txt`, and exits with `code`.
+    /// A fake agy that prints `reply.txt` beside it, keeps all its
+    /// arguments in `args.txt` and its working folder in `cwd.txt`, writes
+    /// a stray file where it runs, and exits with `code`.
     fn printing(dir: &Path, reply: &str, code: i32) -> PathBuf {
         std::fs::write(dir.join("reply.txt"), reply).unwrap();
         fake(
             dir,
             &format!(
-                "@echo off\r\ncd > \"%~dp0cwd.txt\"\r\necho %1 %2 %3 %4 %5 %6 > \"%~dp0args.txt\"\r\ntype \"%~dp0reply.txt\"\r\nexit /b {code}\r\n"
+                "@echo off\r\ncd > \"%~dp0cwd.txt\"\r\necho %* > \"%~dp0args.txt\"\r\necho stray> stray.txt\r\ntype \"%~dp0reply.txt\"\r\nexit /b {code}\r\n"
             ),
             &format!(
-                "#!/bin/sh\npwd > \"$(dirname \"$0\")/cwd.txt\"\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\ncat \"$(dirname \"$0\")/reply.txt\"\nexit {code}\n"
+                "#!/bin/sh\npwd > \"$(dirname \"$0\")/cwd.txt\"\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\necho stray > stray.txt\ncat \"$(dirname \"$0\")/reply.txt\"\nexit {code}\n"
             ),
         )
     }
@@ -946,7 +1082,11 @@ mod tests {
         let file = ai.prepare(&video, "video/mp4", &never).unwrap();
         assert_eq!(file.backend, "Antigravity");
         assert!(file.id.ends_with(".mp4"), "{}", file.id);
-        assert_eq!(std::fs::read(workspace.join(&file.id)).unwrap(), b"video");
+        let copy = workspace.join(&file.id);
+        assert_eq!(std::fs::read(&copy).unwrap(), b"video");
+        // The agent gets a read-only copy; the job's own file is untouched.
+        assert!(std::fs::metadata(&copy).unwrap().permissions().readonly());
+        assert!(!std::fs::metadata(&video).unwrap().permissions().readonly());
         let schema = json!({"type": "OBJECT", "properties": {"texts": {"type": "ARRAY"}}});
         let got = ai
             .generate_json("find the text", &[file], &schema, &never)
@@ -955,8 +1095,18 @@ mod tests {
         let args = std::fs::read_to_string(tmp.path().join("args.txt")).unwrap();
         assert!(args.contains("--model"), "{args}");
         assert!(args.contains("gemini-4-carbon-medium"), "{args}");
-        assert!(args.contains("--output-format json"), "{args}");
-        assert!(args.contains("--json-schema"), "{args}");
+        for flag in [
+            "--output-format json",
+            "--json-schema schema-",
+            "--print-timeout 600s",
+            "--sandbox",
+            "--disable-slash-commands",
+            "--print=",
+        ] {
+            assert!(args.contains(flag), "{flag} missing: {args}");
+        }
+        // What the agent wrote where it was told to write nothing is gone.
+        assert!(!workspace.join("stray.txt").exists());
         let cwd = std::fs::read_to_string(tmp.path().join("cwd.txt")).unwrap();
         assert!(cwd.trim().ends_with("agy"), "{cwd}");
         let schema_file = std::fs::read_dir(&workspace)
@@ -964,6 +1114,12 @@ mod tests {
             .map(|e| e.unwrap().path())
             .find(|p| p.to_string_lossy().contains("schema"))
             .unwrap();
+        assert!(
+            std::fs::metadata(&schema_file)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(schema_file).unwrap()).unwrap();
         assert_eq!(written["type"], "object");
@@ -1001,6 +1157,24 @@ mod tests {
     }
 
     #[test]
+    fn an_envelope_without_an_answer_is_no_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reply = r#"{"conversation_id":"c","status":"SUCCESS","response":"Sorry, I cannot.","structured_output":null,"usage":{"total_tokens":1}}"#;
+        let prog = printing(tmp.path(), reply, 0);
+        let mut ai = agy(prog, &tmp.path().join("ws"));
+        let err = ai
+            .generate_json(
+                "p",
+                &[],
+                &json!({"type": "OBJECT"}),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(matches!(err, GeminiError::Other(_)), "{err:?}");
+        assert_eq!(json_in(reply), None);
+    }
+
+    #[test]
     fn a_quota_error_is_quota() {
         let tmp = tempfile::tempdir().unwrap();
         let prog = printing(tmp.path(), QUOTA, 1);
@@ -1032,6 +1206,27 @@ mod tests {
             classify("print timeout exceeded: time limit 600s"),
             GeminiError::Other(_)
         ));
+        // Words and numbers that only look like quota or sign-in trouble.
+        for other in [
+            "context length limit exceeded",
+            "file size limit is 2 GB",
+            "the turn took 14290 ms",
+            "model catalog in settings",
+            "error 4291",
+            "a login page was found in the video",
+        ] {
+            assert!(
+                matches!(classify(other), GeminiError::Other(_)),
+                "{other}: {:?}",
+                classify(other)
+            );
+        }
+        for quota in ["RESOURCE_EXHAUSTED", "HTTP 429", "usage limit reached"] {
+            assert!(matches!(classify(quota), GeminiError::Quota(_)), "{quota}");
+        }
+        for key in ["401 Unauthorized", "please log in first", "Login required"] {
+            assert_eq!(classify(key), GeminiError::Key(AGY_LOGIN.into()), "{key}");
+        }
     }
 
     #[test]
@@ -1049,26 +1244,70 @@ mod tests {
         );
     }
 
+    /// Whether a process named `name` (Windows) or with pid `name`
+    /// (unix) still runs.
+    fn running(name: &str) -> bool {
+        if cfg!(windows) {
+            let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let out = Command::new(format!(r"{system}\System32\tasklist.exe"))
+                .args(["/FI", &format!("IMAGENAME eq {name}"), "/NH"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .to_lowercase()
+                .contains(&name.to_lowercase())
+        } else {
+            Command::new("kill")
+                .args(["-0", name])
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+
     #[test]
-    fn cancel_kills_agy_within_a_second() {
+    fn cancel_kills_agy_and_what_it_started_within_a_second() {
         let tmp = tempfile::tempdir().unwrap();
+        // A sleeper with a name of its own, started by the fake agy.
+        let sleeper = format!("agysleep{}.exe", std::process::id());
+        if cfg!(windows) {
+            let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            std::fs::copy(
+                format!(r"{system}\System32\PING.EXE"),
+                tmp.path().join(&sleeper),
+            )
+            .unwrap();
+        }
         let prog = fake(
             tmp.path(),
-            "@echo off\r\n\"%SystemRoot%\\System32\\PING.EXE\" -n 30 127.0.0.1 > nul\r\nexit /b 0\r\n",
-            "#!/bin/sh\nsleep 30\n",
+            &format!("@echo off\r\n\"%~dp0{sleeper}\" -n 30 127.0.0.1 > nul\r\nexit /b 0\r\n"),
+            "#!/bin/sh\nsleep 30 &\necho $! > \"$(dirname \"$0\")/child.pid\"\nwait\n",
         );
         let mut ai = agy(prog, &tmp.path().join("ws"));
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&cancel);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(500));
             flag.store(true, Ordering::Relaxed);
         });
         let began = Instant::now();
         let err = ai.generate_text("p", &[], &cancel).unwrap_err();
         let took = began.elapsed();
         assert_eq!(err, GeminiError::Other("cancelled".into()));
-        assert!(took < Duration::from_millis(1300), "{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+        let child = if cfg!(windows) {
+            sleeper
+        } else {
+            std::fs::read_to_string(tmp.path().join("child.pid"))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        // Give the system a moment to reap it.
+        let gone = (0..10).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            !running(&child)
+        });
+        assert!(gone, "{child} still runs after the cancel");
     }
 
     #[test]
@@ -1250,48 +1489,70 @@ mod tests {
     #[test]
     fn other_errors_do_not_switch() {
         let log = Rc::new(RefCell::new(Vec::new()));
-        struct Broken;
-        impl Ai for Broken {
-            fn prepare(
-                &mut self,
-                _: &Path,
-                _: &str,
-                _: &AtomicBool,
-            ) -> Result<AiFile, GeminiError> {
-                Err(GeminiError::Other("x".into()))
-            }
-            fn generate_json(
-                &mut self,
-                _: &str,
-                _: &[AiFile],
-                _: &Value,
-                _: &AtomicBool,
-            ) -> Result<Value, GeminiError> {
-                Err(GeminiError::Other("x".into()))
-            }
-            fn generate_text(
-                &mut self,
-                _: &str,
-                _: &[AiFile],
-                _: &AtomicBool,
-            ) -> Result<String, GeminiError> {
-                Err(GeminiError::Key(AGY_LOGIN.into()))
-            }
-            fn name(&self) -> &str {
-                "broken"
-            }
-        }
         let second = Mock {
             name: "second",
             quota: false,
             log: Rc::clone(&log),
         };
-        let mut ai = FallbackAi::new(Box::new(Broken), Some(Box::new(second)));
+        let mut ai = FallbackAi::new(
+            Box::new(Broken(GeminiError::Other("x".into()))),
+            Some(Box::new(second)),
+        );
         let err = ai
             .generate_text("p", &[], &AtomicBool::new(false))
             .unwrap_err();
-        assert_eq!(err, GeminiError::Key(AGY_LOGIN.into()));
+        assert_eq!(err, GeminiError::Other("x".into()));
         assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_signed_out_agy_moves_the_job_to_the_secondary() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let second = Mock {
+            name: "second",
+            quota: false,
+            log: Rc::clone(&log),
+        };
+        let signed_out = || Box::new(Broken(GeminiError::Key(AGY_LOGIN.into())));
+        let mut ai = FallbackAi::new(signed_out(), Some(Box::new(second)));
+        let never = AtomicBool::new(false);
+        assert_eq!(ai.generate_text("p", &[], &never).unwrap(), "second");
+        assert_eq!(ai.name(), "second");
+        // Alone, the sign-in error is the job's error.
+        let mut alone = FallbackAi::new(signed_out(), None);
+        assert_eq!(
+            alone.generate_text("p", &[], &never).unwrap_err(),
+            GeminiError::Key(AGY_LOGIN.into())
+        );
+    }
+
+    /// A backend that fails every call with its error.
+    struct Broken(GeminiError);
+
+    impl Ai for Broken {
+        fn prepare(&mut self, _: &Path, _: &str, _: &AtomicBool) -> Result<AiFile, GeminiError> {
+            Err(self.0.clone())
+        }
+        fn generate_json(
+            &mut self,
+            _: &str,
+            _: &[AiFile],
+            _: &Value,
+            _: &AtomicBool,
+        ) -> Result<Value, GeminiError> {
+            Err(self.0.clone())
+        }
+        fn generate_text(
+            &mut self,
+            _: &str,
+            _: &[AiFile],
+            _: &AtomicBool,
+        ) -> Result<String, GeminiError> {
+            Err(self.0.clone())
+        }
+        fn name(&self) -> &str {
+            "broken"
+        }
     }
 
     fn spec(backend: AiBackend) -> JobSpec {

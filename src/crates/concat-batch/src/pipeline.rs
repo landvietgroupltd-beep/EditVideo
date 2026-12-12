@@ -421,9 +421,12 @@ impl Job<'_> {
 
     fn analyze(&mut self) -> Done {
         let source = self.file(Step::Download.file());
-        self.tell(Step::Analyze, 0.1, "uploading the video to Gemini");
+        let ai = self.env.ai.name().to_owned();
+        self.tell(Step::Analyze, 0.1, &format!("sending the video to {ai}"));
         let video = self.upload(&source)?;
-        self.tell(Step::Analyze, 0.4, "Gemini is reading the video");
+        // The backend may have changed on the way (quota, sign-in).
+        let ai = self.env.ai.name().to_owned();
+        self.tell(Step::Analyze, 0.4, &format!("{ai} is reading the video"));
         let prompt = self.prompt(
             "analyze",
             &[("text_language", &self.env.profile.gemini_text_language)],
@@ -824,7 +827,12 @@ impl Job<'_> {
                 ..ExportSpec::default()
             };
             self.export_and_wait(spec, Step::Verify)?;
-            self.tell(Step::Verify, share, "asking Gemini what old text is left");
+            let ai = self.env.ai.name().to_owned();
+            self.tell(
+                Step::Verify,
+                share,
+                &format!("asking {ai} what old text is left"),
+            );
             let video = self.upload(&draft)?;
             let prompt = self.prompt(
                 "verify",
@@ -979,7 +987,11 @@ impl Job<'_> {
             ],
         );
         let env = &mut *self.env;
-        let text = env.ai.generate_text(&prompt, &[], &env.cancel)?;
+        let text = env.ai.generate_text(&prompt, &[], &env.cancel);
+        if self.cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        let text = text?;
         let text = text.trim();
         let exports = self.spec.project_dir.join("exports");
         std::fs::create_dir_all(&exports).map_err(|e| format!("{}: {e}", exports.display()))?;
@@ -1785,6 +1797,13 @@ mod tests {
                 .any(|p| p.step == Step::Analyze && p.fraction < 1.0),
             "Analyze was skipped: {reports:?}"
         );
+        // Progress names the backend that is asked.
+        assert!(
+            reports
+                .iter()
+                .any(|p| p.message == "sending the video to Gemini API"),
+            "{reports:?}"
+        );
         let seen = seen.lock().unwrap();
         assert!(seen[0].contains("/upload/v1beta/files"), "{seen:?}");
         assert!(!batch.join("analysis.json").exists());
@@ -1883,6 +1902,43 @@ mod tests {
             "{seen:?}"
         );
         assert!(!spec.project_dir.join("batch/analysis.json").exists());
+    }
+
+    #[test]
+    fn a_cancel_while_the_caption_is_written_is_a_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let (base, _seen) = stand_in(move |line, _| {
+            if line.contains("generateContent") {
+                // The user stops the job while the caption is asked for.
+                flag.store(true, Ordering::Relaxed);
+                let body =
+                    serde_json::json!({"candidates":[{"content":{"parts":[{"text":"Buy now"}]}}]});
+                (200, Vec::new(), body.to_string())
+            } else {
+                refuse()
+            }
+        });
+        let spec = spec(tmp.path());
+        done(
+            &spec,
+            &[
+                (Step::Download, "not a video".into()),
+                (Step::Analyze, serde_json::to_string(&analysis()).unwrap()),
+                (Step::Script, script("Hello po")),
+                (Step::Isolate, "wav".into()),
+                (Step::Voice, r#"{"lines":[],"review":[]}"#.into()),
+                (Step::Build, r#"{"review":[]}"#.into()),
+                (Step::Verify, r#"{"review":[]}"#.into()),
+                (Step::Export, "exports/j1-ph.mp4".into()),
+            ],
+        );
+        let mut env = env(tmp.path(), &base);
+        env.cancel = cancel;
+        let (state, _) = run_collecting(&spec, &mut env);
+        assert_eq!(state, JobState::Cancelled);
+        assert!(!spec.project_dir.join("batch/caption.txt").exists());
     }
 
     fn text(id: &str, start: f64, end: f64, b: [u16; 4]) -> ScreenText {
