@@ -117,6 +117,13 @@ pub fn download(dir: &Path) -> Result<(), concat_core::Halt> {
     )))
 }
 
+/// The server program's file name on this platform.
+const SERVER_FILE: &str = if cfg!(windows) {
+    "llama-server.exe"
+} else {
+    "llama-server"
+};
+
 /// Where `llama-server` is: `CONCAT_LLAMA_SERVER`, beside this program
 /// (PAO.app carries one), then the PATH and Homebrew's.
 pub fn server_program() -> Option<PathBuf> {
@@ -127,10 +134,10 @@ pub fn server_program() -> Option<PathBuf> {
     }
     let beside = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("llama-server")));
+        .and_then(|exe| exe.parent().map(|dir| dir.join(SERVER_FILE)));
     let on_path = std::env::var_os("PATH").into_iter().flat_map(|paths| {
         std::env::split_paths(&paths)
-            .map(|dir| dir.join("llama-server"))
+            .map(|dir| dir.join(SERVER_FILE))
             .collect::<Vec<_>>()
     });
     beside

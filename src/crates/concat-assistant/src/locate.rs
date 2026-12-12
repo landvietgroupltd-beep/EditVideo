@@ -248,7 +248,41 @@ fn login_shell() -> Option<PathBuf> {
     answer.claude.filter(|path| is_executable(path))
 }
 
-#[cfg(not(unix))]
+/// Windows has no login shell to ask. A program started from the Start
+/// menu already has the user's `PATH`, so `claude.exe` is looked for on
+/// it; an npm install puts only `claude.cmd` there, a wrapper around the
+/// package's own `bin\claude.exe`, which is run directly. npm's global
+/// folder, `%APPDATA%\npm`, is looked in even when it is not on `PATH`.
+#[cfg(windows)]
+fn login_shell() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    windows_candidates(&dirs).into_iter().find(|path| is_executable(path))
+}
+
+/// Where `claude.exe` may be for each folder of `dirs`: in it, or inside
+/// the npm package whose `claude.cmd` is in it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_candidates(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in dirs {
+        found.push(dir.join("claude.exe"));
+        found.push(
+            dir.join("node_modules")
+                .join("@anthropic-ai")
+                .join("claude-code")
+                .join("bin")
+                .join("claude.exe"),
+        );
+    }
+    found
+}
+
+#[cfg(not(any(unix, windows)))]
 fn login_shell() -> Option<PathBuf> {
     None
 }
