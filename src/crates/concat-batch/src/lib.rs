@@ -12,5 +12,6 @@ pub mod fit;
 pub mod gemini;
 pub mod job;
 pub mod lang;
+pub mod pipeline;
 pub mod prompts;
 pub mod script;

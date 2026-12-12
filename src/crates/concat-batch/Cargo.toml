@@ -16,6 +16,17 @@ ureq = "2"
 # painter that says whether their words fit.
 concat-project.workspace = true
 concat-text.workspace = true
+# The pipeline: the API every edit and export goes through, the decoder the
+# caption edges are found with, the voice splitter, ElevenLabs and the
+# stretcher that makes a long line fit.
+concat-api.workspace = true
+concat-core.workspace = true
+concat-host.workspace = true
+concat-media.workspace = true
+concat-speech = { workspace = true, features = ["isolate"] }
+concat-stretch.workspace = true
+# Currency amounts in the script that are not the target market's.
+regex = "1"
 
 [dev-dependencies]
 tempfile = "3"

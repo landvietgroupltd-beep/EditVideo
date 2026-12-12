@@ -1,0 +1,1947 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+//! The step pipeline: one job, from a link to an exported video and its
+//! caption (spec section 5.3).
+//!
+//! Each [`Step`] leaves its marker file in `<project>/batch/`, written
+//! through a `.part` file and a rename, so a marker is there only once its
+//! step is whole. A run skips every step whose marker exists, which is how
+//! a stopped or crashed job resumes. `cancel` is looked at between steps
+//! and handed to every long call inside one.
+//!
+//! What a person must look at is gathered at the end from what the steps
+//! kept: foreign currency in the script, lines that do not fit, covers
+//! that cannot be placed and text still showing after the checks. A job
+//! with any of those ends [`JobState::NeedsReview`], never `Done`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use concat_api::{Api, ExportSpec, JobState as ApiJobState, Reply, Request, Response};
+use concat_core::{Halt, Rational};
+use concat_host::session::EditorView;
+use concat_media::{DecodeOptions, Decoder, FrameSource, SeekableSource};
+use concat_project::Command;
+use concat_project::model::VideoSettings;
+use concat_speech::elevenlabs::{self, Voice};
+use concat_speech::isolate::{self, Stems};
+use concat_speech::tts::ReadError;
+use regex::Regex;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::analysis::{self, Analysis, ScreenText};
+use crate::cover::{self, Cover};
+use crate::download::{self, DownloadError};
+use crate::edges;
+use crate::fit::{self, Decision, Slot};
+use crate::gemini::{Client, FileRef, GeminiError};
+use crate::job::{Gender, JobSpec, JobState, Progress, Source, Step};
+use crate::lang::LanguageProfile;
+use crate::prompts;
+use crate::script::{self, Script};
+
+/// What a job runs with.
+pub struct Env {
+    /// The editing API the project is built and exported through.
+    pub api: Api,
+    /// Gemini, with the user's key and model.
+    pub gemini: Client,
+    /// The output language.
+    pub profile: LanguageProfile,
+    /// PAO's config folder, where the prompts live.
+    pub config_dir: PathBuf,
+    /// yt-dlp, when known; otherwise it is looked for.
+    pub ytdlp: Option<PathBuf>,
+    /// The user's Facebook `cookies.txt`.
+    pub cookies: Option<PathBuf>,
+    /// Set to stop the job.
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// The steps, in order.
+const STEPS: [Step; 9] = [
+    Step::Download,
+    Step::Analyze,
+    Step::Script,
+    Step::Isolate,
+    Step::Voice,
+    Step::Build,
+    Step::Verify,
+    Step::Export,
+    Step::Caption,
+];
+
+/// Rounds of fixing covers after the draft check; one more check follows
+/// the last.
+const VERIFY_ROUNDS: usize = 2;
+/// Overlap, in time and in box, above which a leftover is an existing
+/// cover's text peeking out rather than text no cover is on.
+const SAME_COVER_IOU: f64 = 0.5;
+/// How much a cover grows when text still peeks out of it.
+const GROW_LEFTOVER: f64 = 0.04;
+/// A box over this much of the frame, in per-mille squared, cannot be
+/// covered without hiding the picture (spec section 5.7).
+const MAX_COVER_AREA: u32 = 500_000;
+/// Width of the draft the check exports.
+const DRAFT_WIDTH: u32 = 720;
+/// Width every export has (spec global constraints).
+const OUTPUT_WIDTH: u32 = 1080;
+/// Width the caption-edge search decodes frames at.
+const SCAN_WIDTH: u32 = 240;
+/// Frames the caption-edge search keeps decoded.
+const SCAN_CACHE: usize = 240;
+/// Speeds tried before going straight to the fastest.
+const SPEED_TRIES: u32 = 2;
+
+/// Why a step did not finish.
+#[derive(Debug)]
+enum Stop {
+    /// The user cancelled.
+    Cancelled,
+    /// The link could not be downloaded.
+    NeedsSource,
+    /// Anything else, for the person.
+    Failed(String),
+}
+
+impl From<String> for Stop {
+    fn from(message: String) -> Self {
+        Stop::Failed(message)
+    }
+}
+
+impl From<GeminiError> for Stop {
+    fn from(error: GeminiError) -> Self {
+        Stop::Failed(error.to_string())
+    }
+}
+
+type Done = Result<(), Stop>;
+
+/// Runs `spec` to its end, or to the first step that cannot finish,
+/// reporting progress as it goes.
+pub fn run(spec: &JobSpec, env: &mut Env, report: &mut dyn FnMut(Progress)) -> JobState {
+    let batch = spec.project_dir.join("batch");
+    if let Err(e) = std::fs::create_dir_all(&batch) {
+        return JobState::Failed(format!("{}: {e}", batch.display()));
+    }
+    let mut job = Job {
+        spec,
+        env,
+        report,
+        batch,
+    };
+    let mut review = Vec::new();
+    for step in STEPS {
+        if job.cancelled() {
+            return JobState::Cancelled;
+        }
+        if job.is_done(step) {
+            log::info!("job {}: {step:?} was done before", spec.id);
+            job.tell(step, 1.0, "done earlier");
+        } else {
+            log::info!("job {}: {step:?}", spec.id);
+            job.tell(step, 0.0, "starting");
+            match job.step(step) {
+                Ok(()) => job.tell(step, 1.0, "done"),
+                Err(stop) => {
+                    let state = match stop {
+                        _ if job.cancelled() => JobState::Cancelled,
+                        Stop::Cancelled => JobState::Cancelled,
+                        Stop::NeedsSource => JobState::NeedsSource,
+                        Stop::Failed(message) => JobState::Failed(message),
+                    };
+                    log::warn!("job {} stopped at {step:?}: {state:?}", spec.id);
+                    return state;
+                }
+            }
+        }
+        if step == Step::Script {
+            match (job.analysis(), job.script()) {
+                (Ok(a), Ok(s)) => review.extend(currency_review(&a, &s)),
+                (Err(e), _) | (_, Err(e)) => return JobState::Failed(e),
+            }
+        }
+    }
+    for step in [Step::Voice, Step::Build, Step::Verify] {
+        review.extend(job.kept_review(step));
+    }
+    if review.is_empty() {
+        JobState::Done
+    } else {
+        JobState::NeedsReview(review)
+    }
+}
+
+/// One run of one job.
+struct Job<'a> {
+    spec: &'a JobSpec,
+    env: &'a mut Env,
+    report: &'a mut dyn FnMut(Progress),
+    batch: PathBuf,
+}
+
+/// What `vo.json` holds.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct VoiceFile {
+    /// One per voice segment.
+    lines: Vec<PlacedLine>,
+    /// Lines that did not fit.
+    review: Vec<String>,
+}
+
+/// One spoken line, read and fitted.
+#[derive(Debug, Serialize, Deserialize)]
+struct PlacedLine {
+    /// Index into the analysis' voice.
+    seg: usize,
+    /// Timeline second it starts at.
+    start: f64,
+    /// Its file, under `batch/`.
+    file: String,
+    /// What it says, after any rewrite.
+    text: String,
+}
+
+/// What `build.done` and `verify.json` hold.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ReviewFile {
+    review: Vec<String>,
+}
+
+/// What `covers.json` holds: the covers on the timeline and their clips.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CoverFile {
+    covers: Vec<CoverEntry>,
+    clips: Vec<String>,
+}
+
+/// A [`Cover`] as stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct CoverEntry {
+    start: f64,
+    end: f64,
+    box_permille: [u16; 4],
+    bg: String,
+    fg: String,
+    text: String,
+    text_original: String,
+}
+
+impl From<&CoverEntry> for Cover {
+    fn from(c: &CoverEntry) -> Cover {
+        Cover {
+            start: c.start,
+            end: c.end,
+            box_permille: c.box_permille,
+            bg: c.bg.clone(),
+            fg: c.fg.clone(),
+            text: c.text.clone(),
+            text_original: c.text_original.clone(),
+        }
+    }
+}
+
+/// The source video as the build needs it.
+struct SourceInfo {
+    width: u32,
+    height: u32,
+    rate_num: i64,
+    rate_den: i64,
+    duration: f64,
+}
+
+impl SourceInfo {
+    fn fps(&self) -> f64 {
+        self.rate_num as f64 / self.rate_den.max(1) as f64
+    }
+}
+
+impl Job<'_> {
+    fn cancelled(&self) -> bool {
+        self.env.cancel.load(Ordering::Relaxed)
+    }
+
+    fn tell(&mut self, step: Step, fraction: f32, message: &str) {
+        (self.report)(Progress {
+            step,
+            fraction: fraction_of(fraction),
+            message: message.to_owned(),
+        });
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.batch.join(name)
+    }
+
+    fn is_done(&self, step: Step) -> bool {
+        self.file(step.file()).is_file()
+    }
+
+    /// The project folder, as the API names it.
+    fn project(&self) -> String {
+        self.spec.project_dir.to_string_lossy().into_owned()
+    }
+
+    /// The name exports are named after.
+    fn name(&self) -> String {
+        self.spec
+            .project_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.spec.id.clone())
+    }
+
+    fn analysis(&self) -> Result<Analysis, String> {
+        read_json(&self.file(Step::Analyze.file()))
+    }
+
+    fn script(&self) -> Result<Script, String> {
+        read_json(&self.file(Step::Script.file()))
+    }
+
+    /// The review list a finished step kept; a file that cannot be read
+    /// is logged and counts as none.
+    fn kept_review(&self, step: Step) -> Vec<String> {
+        let path = self.file(step.file());
+        let read = match step {
+            Step::Voice => read_json::<VoiceFile>(&path).map(|f| f.review),
+            _ => read_json::<ReviewFile>(&path).map(|f| f.review),
+        };
+        read.unwrap_or_else(|e| {
+            log::warn!("no review list in {}: {e}", path.display());
+            Vec::new()
+        })
+    }
+
+    fn step(&mut self, step: Step) -> Done {
+        match step {
+            Step::Download => self.download(),
+            Step::Analyze => self.analyze(),
+            Step::Script => self.write_script(),
+            Step::Isolate => self.isolate(),
+            Step::Voice => self.voice(),
+            Step::Build => self.build(),
+            Step::Verify => self.verify(),
+            Step::Export => self.export(),
+            Step::Caption => self.caption(),
+        }
+    }
+
+    /// The prompt `name` with `vars` filled in.
+    fn prompt(&self, name: &str, vars: &[(&str, &str)]) -> String {
+        prompts::fill(&prompts::load(&self.env.config_dir, name), vars)
+    }
+
+    fn download(&mut self) -> Done {
+        let out = self.file(Step::Download.file());
+        match &self.spec.source {
+            Source::File(path) => {
+                let part = part_of(&out);
+                std::fs::copy(path, &part).map_err(|e| format!("{}: {e}", path.display()))?;
+                std::fs::rename(&part, &out).map_err(|e| format!("{}: {e}", out.display()))?;
+                Ok(())
+            }
+            Source::Url(link) => {
+                let program = self
+                    .env
+                    .ytdlp
+                    .clone()
+                    .or_else(download::ytdlp_program)
+                    .ok_or("yt-dlp was not found beside PAO or on PATH".to_owned())?;
+                let cookies = self.env.cookies.clone();
+                let cancel = Arc::clone(&self.env.cancel);
+                let report = &mut *self.report;
+                let mut progress = |f: f32| {
+                    report(Progress {
+                        step: Step::Download,
+                        fraction: fraction_of(f),
+                        message: "downloading".into(),
+                    })
+                };
+                download::ytdlp(
+                    &program,
+                    link,
+                    cookies.as_deref(),
+                    &out,
+                    &cancel,
+                    &mut progress,
+                )
+                .map_err(|e| match e {
+                    DownloadError::NeedsSource(why) => {
+                        log::warn!("the link needs its page source: {why}");
+                        Stop::NeedsSource
+                    }
+                    DownloadError::Cancelled => Stop::Cancelled,
+                    DownloadError::Other(why) => Stop::Failed(format!("download failed: {why}")),
+                })
+            }
+        }
+    }
+
+    /// Uploads `file` to Gemini; a cancel during or after is a cancel.
+    fn upload(&self, file: &Path) -> Result<FileRef, Stop> {
+        let cancel = &*self.env.cancel;
+        let gemini = &self.env.gemini;
+        let uploaded = gemini.with_retries(|| gemini.upload(file, "video/mp4", cancel));
+        if self.cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        Ok(uploaded?)
+    }
+
+    fn analyze(&mut self) -> Done {
+        let source = self.file(Step::Download.file());
+        self.tell(Step::Analyze, 0.1, "uploading the video to Gemini");
+        let video = self.upload(&source)?;
+        self.tell(Step::Analyze, 0.4, "Gemini is reading the video");
+        let prompt = self.prompt(
+            "analyze",
+            &[("text_language", &self.env.profile.gemini_text_language)],
+        );
+        let gemini = &self.env.gemini;
+        let schema = analysis::schema();
+        let reply = gemini.with_retries(|| {
+            gemini.generate_json(&prompt, std::slice::from_ref(&video), &schema)
+        })?;
+        let duration = probe(&source)?.duration;
+        let analysis = analysis::parse(reply, duration)?;
+        write_json(&self.file(Step::Analyze.file()), &analysis)
+    }
+
+    fn write_script(&mut self) -> Done {
+        let analysis = self.analysis()?;
+        let shown = serde_json::to_string_pretty(&analysis).map_err(|e| e.to_string())?;
+        let seconds = script::segment_seconds(&analysis);
+        let profile = &self.env.profile;
+        let prompt = self.prompt(
+            "script",
+            &[
+                ("voice_language", &profile.gemini_voice_language),
+                ("text_language", &profile.gemini_text_language),
+                ("seconds", &seconds),
+                ("analysis", &shown),
+            ],
+        );
+        let gemini = &self.env.gemini;
+        let schema = script::schema();
+        let reply = gemini.with_retries(|| gemini.generate_json(&prompt, &[], &schema))?;
+        let script = script::parse(reply, &analysis)?;
+        write_json(&self.file(Step::Script.file()), &script)
+    }
+
+    fn isolate(&mut self) -> Done {
+        let source = self.file(Step::Download.file());
+        let stems = Stems {
+            voice: self.file("voice.wav"),
+            rest: self.file(Step::Isolate.file()),
+        };
+        let cancel = Arc::clone(&self.env.cancel);
+        let fraction = AtomicU32::new(0);
+        let report = &mut *self.report;
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut progress = |f: f32| fraction.store(f.to_bits(), Ordering::Relaxed);
+                isolate::isolate(
+                    &source,
+                    None,
+                    &stems,
+                    isolate::workers_for(None),
+                    &cancel,
+                    &mut progress,
+                )
+            });
+            while !worker.is_finished() {
+                std::thread::sleep(Duration::from_millis(250));
+                report(Progress {
+                    step: Step::Isolate,
+                    fraction: fraction_of(f32::from_bits(fraction.load(Ordering::Relaxed))),
+                    message: "separating the music from the voice".into(),
+                });
+            }
+            worker
+                .join()
+                .unwrap_or_else(|_| Err(Halt::Failed("the voice splitter crashed".into())))
+        });
+        result.map_err(|halt| match halt {
+            Halt::Cancelled => Stop::Cancelled,
+            Halt::Failed(why) => Stop::Failed(format!("separating the voice failed: {why}")),
+        })
+    }
+
+    fn voice(&mut self) -> Done {
+        let profile = &self.env.profile;
+        let (voice_id, which) = match self.spec.gender {
+            Gender::Male => (profile.voice_male.clone(), "voice_male"),
+            Gender::Female => (profile.voice_female.clone(), "voice_female"),
+        };
+        if voice_id.trim().is_empty() || voice_id.starts_with("TODO") {
+            return Err(Stop::Failed(format!(
+                "the {} language has no ElevenLabs voice yet: set {which} in batch-languages.json",
+                profile.id
+            )));
+        }
+        let language = profile.elevenlabs_language_code.clone();
+        let model = profile.elevenlabs_model.clone();
+        let analysis = self.analysis()?;
+        let script = self.script()?;
+        let duration = probe(&self.file(Step::Download.file()))?.duration;
+        std::fs::create_dir_all(self.file("vo")).map_err(|e| e.to_string())?;
+        let mut out = VoiceFile::default();
+        let count = analysis.voice.len();
+        for (i, seg) in analysis.voice.iter().enumerate() {
+            if self.cancelled() {
+                return Err(Stop::Cancelled);
+            }
+            self.tell(
+                Step::Voice,
+                i as f32 / count.max(1) as f32,
+                &format!("reading line {} of {count}", i + 1),
+            );
+            let mut text = script
+                .voice
+                .iter()
+                .find(|l| l.seg == i)
+                .map(|l| l.text.clone())
+                .ok_or(format!("the script has no line for segment {i}"))?;
+            let next = analysis.voice.get(i + 1).map_or(duration, |n| n.start);
+            let slot = Slot {
+                start: seg.start,
+                end: seg.end,
+                room_after: (next - seg.end).max(0.0),
+            };
+            let voice = Voice {
+                voice_id: &voice_id,
+                language_code: &language,
+                model_id: &model,
+            };
+            let (mut speed, mut stretched, mut rewrites, mut tries) = (1.0_f32, false, 0, 0);
+            let mut samples = self.speak(&text, &voice, speed)?;
+            let start = loop {
+                let spoken = samples.len() as f64 / f64::from(elevenlabs::SAMPLE_RATE);
+                match fit::decide(&slot, spoken, speed, stretched, rewrites) {
+                    Decision::Place { start } => break start,
+                    Decision::Speak { speed: faster } => {
+                        tries += 1;
+                        // Each read is a little shorter than the last asked
+                        // for; after a couple, go straight to the fastest.
+                        speed = if tries >= SPEED_TRIES { 1.2 } else { faster };
+                        samples = self.speak(&text, &voice, speed)?;
+                    }
+                    Decision::Stretch { ratio } => {
+                        samples = shorten(&samples, ratio);
+                        stretched = true;
+                    }
+                    Decision::Rewrite => {
+                        rewrites += 1;
+                        let budget = slot.end - slot.start + slot.room_after;
+                        let seconds = (budget - 0.5 * f64::from(rewrites)).max(0.5);
+                        text = self.rewrite(&analysis, i, seconds)?;
+                        (speed, stretched, tries) = (1.0, false, 0);
+                        samples = self.speak(&text, &voice, speed)?;
+                    }
+                    Decision::NeedsReview(why) => {
+                        out.review.push(why);
+                        break slot.start;
+                    }
+                }
+            };
+            let file = format!("vo/{i}.wav");
+            write_file(
+                &self.file(&file),
+                &wav_bytes(&samples, elevenlabs::SAMPLE_RATE),
+            )?;
+            out.lines.push(PlacedLine {
+                seg: i,
+                start,
+                file,
+                text,
+            });
+        }
+        write_json(&self.file(Step::Voice.file()), &out)
+    }
+
+    fn speak(&self, text: &str, voice: &Voice, speed: f32) -> Result<Vec<f32>, Stop> {
+        elevenlabs::speak_voice(
+            elevenlabs::ENDPOINT,
+            text,
+            voice,
+            speed,
+            &self.env.cancel,
+            &mut |_| {},
+        )
+        .map_err(|e| match e {
+            ReadError::Cancelled => Stop::Cancelled,
+            other => Stop::Failed(format!("ElevenLabs: {other}")),
+        })
+    }
+
+    /// Segment `seg` written again by Gemini to be said in `seconds`.
+    fn rewrite(&self, analysis: &Analysis, seg: usize, seconds: f64) -> Result<String, Stop> {
+        let mut one = analysis.clone();
+        one.voice = vec![analysis.voice[seg].clone()];
+        one.texts.clear();
+        let shown = serde_json::to_string_pretty(&one).map_err(|e| e.to_string())?;
+        let seconds = format!("seg 0: {seconds:.1} s");
+        let profile = &self.env.profile;
+        let prompt = self.prompt(
+            "script",
+            &[
+                ("voice_language", &profile.gemini_voice_language),
+                ("text_language", &profile.gemini_text_language),
+                ("seconds", &seconds),
+                ("analysis", &shown),
+            ],
+        );
+        let gemini = &self.env.gemini;
+        let schema = script::schema();
+        let mut reply = gemini.with_retries(|| gemini.generate_json(&prompt, &[], &schema))?;
+        // Only the voice line is asked for; texts are not this call's.
+        reply["texts"] = serde_json::json!([]);
+        // The one segment is segment 0 of `one`.
+        let line = script::parse(reply, &one)?.voice.remove(0);
+        log::info!("segment {seg} rewritten shorter");
+        Ok(line.text)
+    }
+
+    fn build(&mut self) -> Done {
+        let source = self.file(Step::Download.file());
+        let info = probe(&source)?;
+        let (width, height) = output_size(info.width, info.height);
+        let project = self.project();
+        let video = VideoSettings {
+            width,
+            height,
+            rate_num: info.rate_num,
+            rate_den: info.rate_den,
+            ..VideoSettings::default()
+        };
+        self.create_project(video)?;
+        self.tell(Step::Build, 0.1, "placing the video and music");
+        let music = self.file(Step::Isolate.file());
+        let voices: VoiceFile = read_json(&self.file(Step::Voice.file()))?;
+        let api = &mut self.env.api;
+        let video_media = import(api, &project, &source)?;
+        let video_clip = add_clip(api, &project, &video_media, 0.0)?;
+        // The old voice goes: its sound is detached, then removed.
+        let view = apply(
+            api,
+            &project,
+            Command::DetachAudio {
+                clip_id: video_clip.clone(),
+            },
+        )?;
+        let detached: Vec<String> = view
+            .project
+            .active()
+            .clips
+            .iter()
+            .filter(|c| c.detached_from.as_deref() == Some(video_clip.as_str()))
+            .map(|c| c.id.clone())
+            .collect();
+        if !detached.is_empty() {
+            apply(
+                api,
+                &project,
+                Command::RemoveClips {
+                    clip_ids: detached,
+                    ripple: false,
+                },
+            )?;
+        }
+        let music_media = import(api, &project, &music)?;
+        let music_clip = add_clip(api, &project, &music_media, 0.0)?;
+        for line in &voices.lines {
+            let media = import(api, &project, &self.batch.join(&line.file))?;
+            add_clip(api, &project, &media, line.start)?;
+        }
+        if !voices.lines.is_empty() {
+            let duck = Request::ClipsAutoDuck {
+                path: project.clone(),
+                clip_id: music_clip,
+                level: None,
+                attack: None,
+                release: None,
+            };
+            if let Err(e) = call(api, duck) {
+                log::warn!("the music was not ducked under the voice: {e}");
+            }
+        }
+        self.tell(Step::Build, 0.4, "finding where the old text shows");
+        let analysis = self.analysis()?;
+        let script = self.script()?;
+        let mut frames = FrameReader::open(&source, &info);
+        let mut review = Vec::new();
+        let covers = covers_for(
+            &analysis,
+            &script,
+            &info,
+            &mut |t| frames.as_mut().and_then(|f| f.frame(t)),
+            &mut review,
+        );
+        self.tell(Step::Build, 0.8, "covering the old text");
+        let clips = place_covers(&mut self.env.api, &project, &covers, (width, height))?;
+        write_json(&self.file("covers.json"), &CoverFile { covers, clips })?;
+        save(&mut self.env.api, &project)?;
+        write_json(&self.file(Step::Build.file()), &ReviewFile { review })
+    }
+
+    /// Creates the project, or opens one a stopped build left and empties
+    /// its timeline.
+    fn create_project(&mut self, video: VideoSettings) -> Done {
+        let dir = &self.spec.project_dir;
+        let location = dir
+            .parent()
+            .ok_or(format!("{} has no parent folder", dir.display()))?
+            .to_string_lossy()
+            .into_owned();
+        let name = self.name();
+        let project = self.project();
+        let api = &mut self.env.api;
+        let create = Request::ProjectCreate {
+            location,
+            name,
+            video: Some(video),
+        };
+        let Err(refused) = call(api, create) else {
+            return Ok(());
+        };
+        log::info!("reopening the project a stopped build left ({refused})");
+        let view = view_of(call(
+            api,
+            Request::ProjectOpen {
+                path: project.clone(),
+            },
+        )?)?;
+        let clip_ids: Vec<String> = view
+            .project
+            .active()
+            .clips
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        if !clip_ids.is_empty() {
+            apply(
+                api,
+                &project,
+                Command::RemoveClips {
+                    clip_ids,
+                    ripple: false,
+                },
+            )?;
+        }
+        call(
+            api,
+            Request::ProjectSetVideo {
+                path: project,
+                video,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Opens the project when an earlier run built it.
+    fn open_project(&mut self) -> Done {
+        let path = self.project();
+        call(&mut self.env.api, Request::ProjectOpen { path })?;
+        Ok(())
+    }
+
+    fn verify(&mut self) -> Done {
+        self.open_project()?;
+        let source = self.file(Step::Download.file());
+        let info = probe(&source)?;
+        let size = output_size(info.width, info.height);
+        let project = self.project();
+        let covers_path = self.file("covers.json");
+        let mut kept: CoverFile = read_json(&covers_path)?;
+        let analysis = self.analysis()?;
+        let script = self.script()?;
+        let mut frames = FrameReader::open(&source, &info);
+        let draft = self.file("draft.mp4");
+        let draft_height = even(f64::from(DRAFT_WIDTH) * f64::from(size.1) / f64::from(size.0));
+        let mut review = Vec::new();
+        for round in 0..=VERIFY_ROUNDS {
+            if self.cancelled() {
+                return Err(Stop::Cancelled);
+            }
+            let share = round as f32 / (VERIFY_ROUNDS + 1) as f32;
+            self.tell(Step::Verify, share, "exporting a draft to check");
+            let _ = std::fs::remove_file(&draft);
+            let spec = ExportSpec {
+                output: draft.to_string_lossy().into_owned(),
+                width: Some(DRAFT_WIDTH),
+                height: Some(draft_height),
+                codec: Some("h264".into()),
+                preset: Some("veryfast".into()),
+                crf: Some(28),
+                ..ExportSpec::default()
+            };
+            self.export_and_wait(spec, Step::Verify)?;
+            self.tell(Step::Verify, share, "asking Gemini what old text is left");
+            let video = self.upload(&draft)?;
+            let prompt = self.prompt(
+                "verify",
+                &[("text_language", &self.env.profile.gemini_text_language)],
+            );
+            let gemini = &self.env.gemini;
+            let schema = analysis::texts_schema();
+            let reply = gemini.with_retries(|| {
+                gemini.generate_json(&prompt, std::slice::from_ref(&video), &schema)
+            })?;
+            let leftovers = leftovers(analysis::parse(reply, info.duration)?, round);
+            if leftovers.is_empty() {
+                log::info!("no old text left after {round} round(s)");
+                break;
+            }
+            if round == VERIFY_ROUNDS {
+                review.extend(
+                    leftovers
+                        .iter()
+                        .map(|t| format!("{} chữ cũ còn sót", mmss(t.start))),
+                );
+                break;
+            }
+            log::info!("{} leftover text(s) in round {round}", leftovers.len());
+            for fix in plan_fixes(&kept.covers, &leftovers) {
+                match fix {
+                    Fix::Grow(i) => {
+                        let c = &mut kept.covers[i];
+                        c.box_permille = grow(c.box_permille, GROW_LEFTOVER);
+                    }
+                    Fix::Add(t) => {
+                        if area(t.box_permille) > MAX_COVER_AREA {
+                            review.push(format!("{} chữ phủ quá nửa khung", mmss(t.start)));
+                            continue;
+                        }
+                        let words = words_for(&t, &analysis, &script);
+                        let (start, end, bg) = refine_text(
+                            &mut |s| frames.as_mut().and_then(|f| f.frame(s)),
+                            info.fps(),
+                            &t,
+                            0.0,
+                            info.duration,
+                        );
+                        kept.covers.push(entry_of(&t, start, end, bg, words));
+                    }
+                }
+            }
+            let api = &mut self.env.api;
+            apply(
+                api,
+                &project,
+                Command::RemoveClips {
+                    clip_ids: std::mem::take(&mut kept.clips),
+                    ripple: false,
+                },
+            )?;
+            kept.clips = place_covers(api, &project, &kept.covers, size)?;
+            write_json(&covers_path, &kept)?;
+            save(api, &project)?;
+        }
+        let _ = std::fs::remove_file(&draft);
+        write_json(&self.file(Step::Verify.file()), &ReviewFile { review })
+    }
+
+    /// Starts an export and waits for it, reporting its progress under
+    /// `step`; a cancel stops it.
+    fn export_and_wait(&mut self, spec: ExportSpec, step: Step) -> Done {
+        let path = self.project();
+        let started = match call(&mut self.env.api, Request::ExportRun { path, spec })? {
+            Reply::Started(started) => started,
+            _ => return Err(Stop::Failed("the export did not start".into())),
+        };
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if self.cancelled() {
+                let job = started.job.clone();
+                let _ = call(&mut self.env.api, Request::ExportCancel { job });
+                return Err(Stop::Cancelled);
+            }
+            let status = self
+                .env
+                .api
+                .job_status(&started.job)
+                .map_err(|e| e.message)?;
+            match status.state {
+                ApiJobState::Running => {
+                    let stage = status.stage.unwrap_or_else(|| "rendering".into());
+                    self.tell(step, status.fraction as f32, &stage);
+                }
+                ApiJobState::Done => return Ok(()),
+                ApiJobState::Cancelled => return Err(Stop::Cancelled),
+                ApiJobState::Failed => {
+                    let why = status.error.map(|e| e.message).unwrap_or_default();
+                    return Err(Stop::Failed(format!("the export failed: {why}")));
+                }
+            }
+        }
+    }
+
+    fn export(&mut self) -> Done {
+        self.open_project()?;
+        let info = probe(&self.file(Step::Download.file()))?;
+        let (width, height) = output_size(info.width, info.height);
+        let exports = self.spec.project_dir.join("exports");
+        std::fs::create_dir_all(&exports).map_err(|e| format!("{}: {e}", exports.display()))?;
+        let output = exports.join(format!("{}-ph.mp4", self.name()));
+        let spec = ExportSpec {
+            output: output.to_string_lossy().into_owned(),
+            width: Some(width),
+            height: Some(height),
+            rate_num: Some(info.rate_num),
+            rate_den: Some(info.rate_den),
+            codec: Some("h264".into()),
+            ..ExportSpec::default()
+        };
+        self.export_and_wait(spec, Step::Export)?;
+        let written = probe(&output)?;
+        let frame = 1.0 / info.fps();
+        if (written.duration - info.duration).abs() > frame + 1e-6 {
+            return Err(Stop::Failed(format!(
+                "the export lasts {:.3} s, the source {:.3} s: more than a frame apart",
+                written.duration, info.duration
+            )));
+        }
+        write_file(
+            &self.file(Step::Export.file()),
+            output.to_string_lossy().as_bytes(),
+        )
+    }
+
+    fn caption(&mut self) -> Done {
+        let analysis = self.analysis()?;
+        let script = self.script()?;
+        let offers = analysis.offers.join("\n");
+        let mut said: Vec<String> = script.voice.iter().map(|l| l.text.clone()).collect();
+        said.extend(script.texts.iter().map(|l| l.text.clone()));
+        let said = said.join("\n");
+        let prompt = self.prompt(
+            "caption",
+            &[
+                ("text_language", &self.env.profile.gemini_text_language),
+                ("product", &analysis.product),
+                ("offers", &offers),
+                ("script", &said),
+            ],
+        );
+        let gemini = &self.env.gemini;
+        let text = gemini.with_retries(|| gemini.generate_text(&prompt, &[]))?;
+        let text = text.trim();
+        let exports = self.spec.project_dir.join("exports");
+        std::fs::create_dir_all(&exports).map_err(|e| format!("{}: {e}", exports.display()))?;
+        write_file(
+            &exports.join(format!("{}-caption.txt", self.name())),
+            text.as_bytes(),
+        )?;
+        write_file(&self.file(Step::Caption.file()), text.as_bytes())
+    }
+}
+
+/// A fraction a progress bar can show: NaN and infinities are 0.
+fn fraction_of(f: f32) -> f32 {
+    if f.is_finite() {
+        f.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// `path` with `.part` appended.
+fn part_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+/// Writes `bytes` to `path` through `path.part` and a rename.
+fn write_file(path: &Path, bytes: &[u8]) -> Done {
+    let part = part_of(path);
+    std::fs::write(&part, bytes).map_err(|e| format!("{}: {e}", part.display()))?;
+    std::fs::rename(&part, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Done {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    write_file(path, text.as_bytes())
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Seconds as `mm:ss`.
+fn mmss(seconds: f64) -> String {
+    let total = if seconds.is_finite() {
+        seconds.max(0.0) as u64
+    } else {
+        0
+    };
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+/// What a video file is, for the build: its picture, rate and length.
+fn probe(path: &Path) -> Result<SourceInfo, String> {
+    let summary = concat_host::media::probe(&path.to_string_lossy())?;
+    let video = summary
+        .video
+        .ok_or(format!("{} has no picture", path.display()))?;
+    let (rate_num, rate_den) = rate_of(&video.frame_rate_fraction)
+        .or_else(|| {
+            let rate = Rational::approximate(video.frame_rate)?;
+            Some((rate.numerator(), rate.denominator()))
+        })
+        .ok_or(format!("{} has no frame rate", path.display()))?;
+    let duration = summary
+        .duration
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .ok_or(format!("{} has no duration", path.display()))?;
+    Ok(SourceInfo {
+        width: video.width,
+        height: video.height,
+        rate_num,
+        rate_den,
+        duration,
+    })
+}
+
+/// `"30000/1001"` as its two numbers.
+fn rate_of(fraction: &str) -> Option<(i64, i64)> {
+    let (num, den) = fraction.split_once('/')?;
+    let (num, den) = (num.trim().parse().ok()?, den.trim().parse().ok()?);
+    (num > 0 && den > 0).then_some((num, den))
+}
+
+/// Rounded to the nearest even number, at least 2.
+fn even(value: f64) -> u32 {
+    ((value / 2.0).round() as u32).max(1) * 2
+}
+
+/// The export size: 1080x1920 for a 9:16 source, otherwise width 1080
+/// with the source's shape. Never cropped, never letterboxed.
+fn output_size(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (OUTPUT_WIDTH, 1920);
+    }
+    let shape = f64::from(width) / f64::from(height);
+    if (shape - 9.0 / 16.0).abs() < 0.01 {
+        return (OUTPUT_WIDTH, 1920);
+    }
+    (
+        OUTPUT_WIDTH,
+        even(f64::from(OUTPUT_WIDTH) * f64::from(height) / f64::from(width)),
+    )
+}
+
+/// The currency amounts the target market does not use: a number beside a
+/// currency sign or code that is not the peso's.
+fn foreign_money() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        let money = r"(?:[$€£¥₮₩₫₹₽฿₺₴₦₡₲₵₸₼₾¢]|\b(?:USD|EUR|GBP|JPY|CNY|RMB|KRW|VND|MNT|THB|IDR|MYR|SGD|INR|RUB|AUD|CAD|HKD|TWD)\b|tugriks?|төгрөг\w*|đồng|đ\b)";
+        Regex::new(&format!(r"(?i)(?:{money}\s*\d|\d[\d.,]*\s*{money})"))
+            .expect("the currency pattern is valid")
+    })
+}
+
+/// One review entry per script line holding a foreign currency amount,
+/// at the time its segment or text starts.
+fn currency_review(analysis: &Analysis, script: &Script) -> Vec<String> {
+    let money = foreign_money();
+    let voice = script.voice.iter().filter_map(|l| {
+        let at = analysis.voice.get(l.seg).map_or(0.0, |s| s.start);
+        money.is_match(&l.text).then_some(at)
+    });
+    let texts = script.texts.iter().filter_map(|l| {
+        let at = analysis
+            .texts
+            .iter()
+            .find(|t| t.id == l.id)
+            .map_or(0.0, |t| t.start);
+        money.is_match(&l.text).then_some(at)
+    });
+    voice
+        .chain(texts)
+        .map(|at| format!("{} giá tiền ngoại tệ", mmss(at)))
+        .collect()
+}
+
+/// How much two time spans overlap, over their union.
+fn time_iou(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let inter = (a.1.min(b.1) - a.0.max(b.0)).max(0.0);
+    let union = (a.1 - a.0).max(0.0) + (b.1 - b.0).max(0.0) - inter;
+    if union > 0.0 { inter / union } else { 0.0 }
+}
+
+/// How much two `[x, y, w, h]` boxes overlap, over their union.
+fn box_iou(a: [u16; 4], b: [u16; 4]) -> f64 {
+    let [ax, ay, aw, ah] = a.map(f64::from);
+    let [bx, by, bw, bh] = b.map(f64::from);
+    let w = ((ax + aw).min(bx + bw) - ax.max(bx)).max(0.0);
+    let h = ((ay + ah).min(by + bh) - ay.max(by)).max(0.0);
+    let inter = w * h;
+    let union = aw * ah + bw * bh - inter;
+    if union > 0.0 { inter / union } else { 0.0 }
+}
+
+/// A box's area, in per-mille squared.
+fn area(b: [u16; 4]) -> u32 {
+    u32::from(b[2]) * u32::from(b[3])
+}
+
+/// `b` grown by `share` of its size, half on each side, inside the frame.
+fn grow(b: [u16; 4], share: f64) -> [u16; 4] {
+    let [x, y, w, h] = b.map(f64::from);
+    let (dw, dh) = (w * share / 2.0, h * share / 2.0);
+    let x0 = (x - dw).max(0.0);
+    let y0 = (y - dh).max(0.0);
+    let x1 = (x + w + dw).min(1000.0);
+    let y1 = (y + h + dh).min(1000.0);
+    [x0, y0, x1 - x0, y1 - y0].map(|v| v.round() as u16)
+}
+
+/// The verify reply's texts that still need covering, with ids of their
+/// own (`r<round>-<n>`) so they never collide with the analysis' `t<n>`.
+fn leftovers(found: Analysis, round: usize) -> Vec<ScreenText> {
+    found
+        .texts
+        .into_iter()
+        .filter(|t| !t.keep)
+        .enumerate()
+        .map(|(n, mut t)| {
+            t.id = format!("r{round}-{}", n + 1);
+            t
+        })
+        .collect()
+}
+
+/// What to do about one leftover text.
+#[derive(Debug, Clone, PartialEq)]
+enum Fix {
+    /// The cover at this index is on it already: grow it.
+    Grow(usize),
+    /// No cover is on it: add one.
+    Add(ScreenText),
+}
+
+/// One fix per leftover: grow the cover it overlaps (by IoU over 0.5 in
+/// both time and box), otherwise a new cover. A cover is grown once per
+/// round however many leftovers it has.
+fn plan_fixes(covers: &[CoverEntry], leftovers: &[ScreenText]) -> Vec<Fix> {
+    let mut fixes = Vec::new();
+    for t in leftovers {
+        let on = covers.iter().position(|c| {
+            time_iou((c.start, c.end), (t.start, t.end)) > SAME_COVER_IOU
+                && box_iou(c.box_permille, t.box_permille) > SAME_COVER_IOU
+        });
+        let fix = match on {
+            Some(i) => Fix::Grow(i),
+            None => Fix::Add(t.clone()),
+        };
+        if !fixes.contains(&fix) {
+            fixes.push(fix);
+        }
+    }
+    fixes
+}
+
+/// The new words for a leftover the build had no cover for: the
+/// translation of the analysis text that read the same, or none (a plain
+/// plate) when there is no such text.
+fn words_for(t: &ScreenText, analysis: &Analysis, script: &Script) -> String {
+    let same = |a: &str| a.trim().to_lowercase() == t.text_original.trim().to_lowercase();
+    analysis
+        .texts
+        .iter()
+        .filter(|a| same(&a.text_original))
+        .find_map(|a| script.texts.iter().find(|l| l.id == a.id))
+        .map(|l| l.text.clone())
+        .unwrap_or_else(|| {
+            log::warn!(
+                "no translation for leftover {:?}; covering it with a plain box",
+                t.text_original
+            );
+            String::new()
+        })
+}
+
+/// `#rrggbb` as its channels.
+fn rgb_of(hex: &str) -> Option<[u8; 3]> {
+    let hex = hex.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some([channel(0)?, channel(2)?, channel(4)?])
+}
+
+fn hex_of(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+/// A text's frame-accurate span and the colour behind it: Gemini's colour
+/// when the frame in the middle of its time shows it on the box's border,
+/// otherwise the colour sampled there.
+fn refine_text(
+    frames: &mut dyn FnMut(f64) -> Option<edges::Frame>,
+    fps: f64,
+    t: &ScreenText,
+    lower: f64,
+    upper: f64,
+) -> (f64, f64, [u8; 3]) {
+    let given = rgb_of(&t.bg_color);
+    let bg = match (frames((t.start + t.end) / 2.0), given) {
+        (Some(frame), Some(bg)) if edges::box_present(&frame, t.box_permille, bg) => bg,
+        (Some(frame), _) => edges::sample_bg(&frame, t.box_permille),
+        (None, given) => given.unwrap_or([0, 0, 0]),
+    };
+    let (start, end) = edges::refine(
+        frames,
+        fps,
+        t.start,
+        t.end,
+        t.box_permille,
+        bg,
+        lower,
+        upper,
+    );
+    (start, end, bg)
+}
+
+fn entry_of(t: &ScreenText, start: f64, end: f64, bg: [u8; 3], text: String) -> CoverEntry {
+    let fg = if rgb_of(&t.text_color).is_some() {
+        t.text_color.clone()
+    } else {
+        "#ffffff".into()
+    };
+    CoverEntry {
+        start,
+        end,
+        box_permille: t.box_permille,
+        bg: hex_of(bg),
+        fg,
+        text,
+        text_original: t.text_original.clone(),
+    }
+}
+
+/// The covers for every translated text: frame-accurate spans that stop at
+/// the neighbouring caption in the same place. A box too large to cover
+/// goes to `review` instead.
+fn covers_for(
+    analysis: &Analysis,
+    script: &Script,
+    info: &SourceInfo,
+    frames: &mut dyn FnMut(f64) -> Option<edges::Frame>,
+    review: &mut Vec<String>,
+) -> Vec<CoverEntry> {
+    let texts: Vec<(&ScreenText, &str)> = analysis
+        .texts
+        .iter()
+        .filter(|t| !t.keep)
+        .filter_map(|t| {
+            let line = script.texts.iter().find(|l| l.id == t.id)?;
+            Some((t, line.text.as_str()))
+        })
+        .collect();
+    let mut covers = Vec::new();
+    for &(t, words) in &texts {
+        if area(t.box_permille) > MAX_COVER_AREA {
+            review.push(format!("{} chữ phủ quá nửa khung", mmss(t.start)));
+            continue;
+        }
+        let (lower, upper) = neighbour_bounds(t, texts.iter().map(|(n, _)| *n), info.duration);
+        let (start, end, bg) = refine_text(frames, info.fps(), t, lower, upper);
+        covers.push(entry_of(t, start, end, bg, words.to_owned()));
+    }
+    covers
+}
+
+/// The limits [`edges::refine`] may not cross for `t`: the end of the
+/// caption before it in about the same box, and the start of the one
+/// after; 0 and `duration` when there is none.
+fn neighbour_bounds<'a>(
+    t: &ScreenText,
+    all: impl Iterator<Item = &'a ScreenText>,
+    duration: f64,
+) -> (f64, f64) {
+    let (mut lower, mut upper) = (0.0_f64, duration);
+    for n in all {
+        if n.id == t.id || box_iou(n.box_permille, t.box_permille) <= SAME_COVER_IOU {
+            continue;
+        }
+        if n.start < t.start {
+            lower = lower.max(n.end.min(t.start));
+        } else if n.start > t.start {
+            upper = upper.min(n.start.max(t.end));
+        }
+    }
+    (lower, upper)
+}
+
+/// Places `covers` as text clips, the pieces of a moving caption as one
+/// keyed clip; the clips' ids.
+fn place_covers(
+    api: &mut Api,
+    project: &str,
+    covers: &[CoverEntry],
+    (width, height): (u32, u32),
+) -> Result<Vec<String>, Stop> {
+    let moving = cover::merge_moving(covers.iter().map(Cover::from).collect());
+    let mut ids = Vec::with_capacity(moving.len());
+    for m in moving {
+        let (add, then) = m.commands(width, height);
+        let id = apply(api, project, add)?
+            .created_id
+            .ok_or("a cover was not placed".to_owned())?;
+        for command in then(id.clone()) {
+            apply(api, project, command)?;
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// One request, its reply or the refusal's sentence.
+fn call(api: &mut Api, request: Request) -> Result<Reply, String> {
+    match api.dispatch(request) {
+        Response::Result(reply) => Ok(reply),
+        Response::Error(error) => Err(error.message),
+    }
+}
+
+fn view_of(reply: Reply) -> Result<Box<EditorView>, String> {
+    match reply {
+        Reply::View(view) => Ok(view),
+        _ => Err("the API answered without the project".into()),
+    }
+}
+
+fn apply(api: &mut Api, project: &str, command: Command) -> Result<Box<EditorView>, String> {
+    view_of(call(
+        api,
+        Request::EditApply {
+            path: project.to_owned(),
+            command: Box::new(command),
+        },
+    )?)
+}
+
+fn save(api: &mut Api, project: &str) -> Done {
+    call(
+        api,
+        Request::ProjectSave {
+            path: project.to_owned(),
+            name: None,
+        },
+    )?;
+    Ok(())
+}
+
+/// Puts `file` in the project's bin; its media id.
+fn import(api: &mut Api, project: &str, file: &Path) -> Result<String, String> {
+    let name = file.to_string_lossy().into_owned();
+    let view = view_of(call(
+        api,
+        Request::MediaImport {
+            path: project.to_owned(),
+            file: name.clone(),
+        },
+    )?)?;
+    if let Some(id) = view.created_id {
+        return Ok(id);
+    }
+    // Already in the bin, from a build that stopped part way.
+    view.project
+        .media
+        .iter()
+        .find(|m| Path::new(&m.path) == file)
+        .map(|m| m.id.clone())
+        .ok_or(format!("{name} did not go into the project"))
+}
+
+/// A clip of `media` at `start` on the lowest free lane; its id.
+fn add_clip(api: &mut Api, project: &str, media: &str, start: f64) -> Result<String, String> {
+    apply(
+        api,
+        project,
+        Command::AddClipAtFirstFree {
+            media_id: media.to_owned(),
+            start,
+        },
+    )?
+    .created_id
+    .ok_or(format!("no clip of {media} was placed"))
+}
+
+/// `samples` made `ratio` times as long (under 1: shorter) at the same
+/// pitch.
+fn shorten(samples: &[f32], ratio: f64) -> Vec<f32> {
+    if !(ratio.is_finite() && ratio > 0.0) || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let mut given = false;
+    let source = |into: &mut Vec<f32>| {
+        if given {
+            return false;
+        }
+        given = true;
+        into.extend_from_slice(samples);
+        true
+    };
+    let mut stretch = concat_stretch::Stretch::new(
+        elevenlabs::SAMPLE_RATE,
+        1,
+        concat_stretch::Constant(1.0 / ratio),
+        source,
+        Some(samples.len() as u64),
+    );
+    let mut out = vec![0.0; (samples.len() as f64 * ratio).round() as usize];
+    stretch.render(&mut out);
+    out
+}
+
+/// Mono samples as a 16-bit PCM WAV file.
+fn wav_bytes(samples: &[f32], rate: u32) -> Vec<u8> {
+    let data = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    for s in samples {
+        let v = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// The source's frames, small, for the caption-edge search: decoded in
+/// order and kept, so the search's walk frame by frame either way costs a
+/// seek a second rather than one a frame.
+struct FrameReader {
+    decoder: Decoder,
+    fps: f64,
+    cache: BTreeMap<u64, edges::Frame>,
+    /// The last frame decoded.
+    at: Option<u64>,
+}
+
+impl FrameReader {
+    /// A reader of `path`, or `None` (logged) when it cannot be opened: the
+    /// search then keeps Gemini's times, widened.
+    fn open(path: &Path, info: &SourceInfo) -> Option<FrameReader> {
+        let width = SCAN_WIDTH.min(info.width.max(2)) & !1;
+        let height = even(f64::from(width) * f64::from(info.height) / f64::from(info.width.max(1)));
+        let options = DecodeOptions::default().scaled_to(width, height);
+        match Decoder::open(path, &options) {
+            Ok(decoder) => Some(FrameReader {
+                decoder,
+                fps: info.fps(),
+                cache: BTreeMap::new(),
+                at: None,
+            }),
+            Err(e) => {
+                log::warn!("cannot read the frames of {}: {e}", path.display());
+                None
+            }
+        }
+    }
+
+    /// The frame shown at `t`, or `None` past the end.
+    fn frame(&mut self, t: f64) -> Option<edges::Frame> {
+        if !(t.is_finite() && t >= 0.0) {
+            return None;
+        }
+        let want = (t * self.fps).round() as u64;
+        if let Some(frame) = self.cache.get(&want) {
+            return Some(frame.clone());
+        }
+        let near = (self.fps * 2.0) as u64;
+        let ahead = self.at.is_some_and(|at| at < want && want - at <= near);
+        if !ahead {
+            // A second back, so a walk backward finds its frames kept.
+            let from = want.saturating_sub(self.fps as u64) as f64 / self.fps;
+            let to = Rational::approximate(from).unwrap_or(Rational::ZERO);
+            if let Err(e) = self.decoder.seek(to) {
+                log::warn!("seek to {from:.2} s failed: {e}");
+                return None;
+            }
+            self.at = None;
+        }
+        loop {
+            match self.decoder.next_frame() {
+                Ok(Some(frame)) => {
+                    let index = match self.decoder.position() {
+                        Some(p) => (p.as_f64() * self.fps).round() as u64,
+                        None => self.at.map_or(0, |at| at + 1),
+                    };
+                    self.at = Some(index);
+                    if frame.bytes_per_pixel() == 4 {
+                        let rgb = frame
+                            .pixels()
+                            .chunks_exact(4)
+                            .flat_map(|p| [p[0], p[1], p[2]])
+                            .collect();
+                        self.cache.insert(
+                            index,
+                            edges::Frame {
+                                width: frame.width(),
+                                height: frame.height(),
+                                rgb,
+                            },
+                        );
+                    }
+                    if index >= want {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    log::warn!("decoding a frame failed: {e}");
+                    break;
+                }
+            }
+        }
+        while self.cache.len() > SCAN_CACHE {
+            let first = *self.cache.keys().next()?;
+            let last = *self.cache.keys().next_back()?;
+            let far = if want.abs_diff(first) > want.abs_diff(last) {
+                first
+            } else {
+                last
+            };
+            self.cache.remove(&far);
+        }
+        self.cache.get(&want).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::{Analysis, VoiceSeg};
+    use crate::job::{Gender, Source, Step};
+    use crate::script::{Script, VoiceLine};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+
+    /// A reply: status, extra headers, body.
+    type Reply = (u16, Vec<(String, String)>, String);
+
+    /// A stand-in for Google that answers every request with `answer`
+    /// (given the request line and the server's base URL) and keeps each
+    /// request line. It runs until the test process ends.
+    fn stand_in(
+        answer: impl Fn(&str, &str) -> Reply + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (kept, own) = (Arc::clone(&seen), base.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).unwrap();
+                kept.lock().unwrap().push(first.trim().to_owned());
+                let (status, headers, body) = answer(first.trim(), &own);
+                let mut text = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in headers {
+                    text.push_str(&format!("{k}: {v}\r\n"));
+                }
+                text.push_str("\r\n");
+                text.push_str(&body);
+                let _ = stream.write_all(text.as_bytes());
+            }
+        });
+        (base, seen)
+    }
+
+    fn refuse() -> Reply {
+        (400, Vec::new(), r#"{"error":{"message":"no"}}"#.to_owned())
+    }
+
+    fn env(dir: &Path, base: &str) -> Env {
+        let api = Api::with_dirs(
+            concat_api::AppDirs::under(&dir.join("app")),
+            Arc::new(|_| {}),
+        );
+        let config_dir = dir.join("config");
+        let profile = crate::lang::load(&config_dir).unwrap().remove(0);
+        Env {
+            api,
+            gemini: Client::new(base, "KEY".into(), "gemini-x".into()),
+            profile,
+            config_dir,
+            ytdlp: None,
+            cookies: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn spec(dir: &Path) -> JobSpec {
+        JobSpec {
+            id: "j1".into(),
+            source: Source::File(dir.join("in.mp4")),
+            language: "ph".into(),
+            gender: Gender::Female,
+            project_dir: dir.join("projects").join("j1"),
+            gemini_model: "gemini-x".into(),
+        }
+    }
+
+    /// Writes the marker of each of `steps` in the job's batch folder.
+    fn done(spec: &JobSpec, steps: &[(Step, String)]) {
+        let batch = spec.project_dir.join("batch");
+        std::fs::create_dir_all(&batch).unwrap();
+        for (step, text) in steps {
+            std::fs::write(batch.join(step.file()), text).unwrap();
+        }
+    }
+
+    fn analysis() -> Analysis {
+        Analysis {
+            language_source: "Mongolian".into(),
+            product: "X".into(),
+            offers: Vec::new(),
+            voice: vec![VoiceSeg {
+                start: 0.0,
+                end: 2.0,
+                text_original: "a".into(),
+                meaning: "a".into(),
+            }],
+            texts: Vec::new(),
+        }
+    }
+
+    fn script(line: &str) -> String {
+        serde_json::to_string(&Script {
+            voice: vec![VoiceLine {
+                seg: 0,
+                text: line.into(),
+            }],
+            texts: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    fn run_collecting(spec: &JobSpec, env: &mut Env) -> (JobState, Vec<Progress>) {
+        let mut seen = Vec::new();
+        let state = run(spec, env, &mut |p| seen.push(p));
+        (state, seen)
+    }
+
+    #[test]
+    fn partial_step_file_is_redone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, seen) = stand_in(|_, _| refuse());
+        let spec = spec(tmp.path());
+        done(&spec, &[(Step::Download, "not a video".into())]);
+        let batch = spec.project_dir.join("batch");
+        std::fs::write(batch.join("analysis.json.part"), "{").unwrap();
+        let mut env = env(tmp.path(), &base);
+        let (state, reports) = run_collecting(&spec, &mut env);
+        assert!(matches!(state, JobState::Failed(_)), "{state:?}");
+        assert!(
+            reports
+                .iter()
+                .any(|p| p.step == Step::Analyze && p.fraction < 1.0),
+            "Analyze was skipped: {reports:?}"
+        );
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].contains("/upload/v1beta/files"), "{seen:?}");
+        assert!(!batch.join("analysis.json").exists());
+    }
+
+    #[test]
+    fn done_steps_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, seen) = stand_in(|_, _| refuse());
+        let spec = spec(tmp.path());
+        done(
+            &spec,
+            &[
+                (Step::Download, "not a video".into()),
+                (Step::Analyze, serde_json::to_string(&analysis()).unwrap()),
+                (Step::Script, script("Hello po")),
+            ],
+        );
+        let mut env = env(tmp.path(), &base);
+        let (state, reports) = run_collecting(&spec, &mut env);
+        // The fake source cannot be split, so the run stops at Isolate.
+        assert!(matches!(state, JobState::Failed(_)), "{state:?}");
+        assert_eq!(reports.last().map(|p| p.step), Some(Step::Isolate));
+        assert!(
+            !reports.iter().any(|p| matches!(
+                p.step,
+                Step::Download | Step::Analyze | Step::Script
+            ) && p.fraction < 1.0),
+            "{reports:?}"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn foreign_currency_needs_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, seen) = stand_in(|_, _| refuse());
+        let spec = spec(tmp.path());
+        done(
+            &spec,
+            &[
+                (Step::Download, "not a video".into()),
+                (Step::Analyze, serde_json::to_string(&analysis()).unwrap()),
+                (Step::Script, script("50000₮ lang po!")),
+                (Step::Isolate, "wav".into()),
+                (Step::Voice, r#"{"lines":[],"review":[]}"#.into()),
+                (Step::Build, r#"{"review":[]}"#.into()),
+                (Step::Verify, r#"{"review":[]}"#.into()),
+                (Step::Export, "exports/j1-ph.mp4".into()),
+                (Step::Caption, "Buy now".into()),
+            ],
+        );
+        let mut env = env(tmp.path(), &base);
+        let (state, _) = run_collecting(&spec, &mut env);
+        assert_eq!(
+            state,
+            JobState::NeedsReview(vec!["00:00 giá tiền ngoại tệ".into()])
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancel_stops_between_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let (base, seen) = stand_in(move |line, base| {
+            if line.contains("/upload/v1beta/files") {
+                // The user stops the job while the video uploads.
+                flag.store(true, Ordering::Relaxed);
+                let url = vec![("X-Goog-Upload-URL".to_owned(), format!("{base}/up"))];
+                (200, url, "{}".to_owned())
+            } else if line.starts_with("POST /up") {
+                let file =
+                    r#"{"file":{"name":"files/a","uri":"https://x/files/a","state":"ACTIVE"}}"#;
+                (200, Vec::new(), file.to_owned())
+            } else {
+                refuse()
+            }
+        });
+        let spec = spec(tmp.path());
+        done(&spec, &[(Step::Download, "not a video".into())]);
+        let mut env = env(tmp.path(), &base);
+        env.cancel = cancel;
+        let (state, _) = run_collecting(&spec, &mut env);
+        assert_eq!(state, JobState::Cancelled);
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen.iter().any(|l| l.contains("generateContent")),
+            "{seen:?}"
+        );
+        assert!(!spec.project_dir.join("batch/analysis.json").exists());
+    }
+
+    fn text(id: &str, start: f64, end: f64, b: [u16; 4]) -> ScreenText {
+        ScreenText {
+            id: id.into(),
+            start,
+            end,
+            box_permille: b,
+            bg_color: "#ffffff".into(),
+            text_color: "#000000".into(),
+            text_original: "Сайн".into(),
+            kind: crate::analysis::TextKind::Caption,
+            keep: false,
+        }
+    }
+
+    fn entry(start: f64, end: f64, b: [u16; 4]) -> CoverEntry {
+        entry_of(
+            &text("t1", start, end, b),
+            start,
+            end,
+            [255, 255, 255],
+            "Hi".into(),
+        )
+    }
+
+    #[test]
+    fn foreign_money_is_found_and_pesos_are_not() {
+        let money = foreign_money();
+        for yes in [
+            "50000₮",
+            "₮ 50 000",
+            "only 10 USD",
+            "$5 off",
+            "100 MNT",
+            "20 000 төгрөг",
+            "99.000đ",
+            "50.000 đồng",
+        ] {
+            assert!(money.is_match(yes), "{yes}");
+        }
+        for no in [
+            "₱500",
+            "PHP 500",
+            "50% off",
+            "Buy 3 take 1",
+            "USD",
+            "Call 0917",
+        ] {
+            assert!(!money.is_match(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn currency_review_names_each_line_at_its_time() {
+        let mut a = analysis();
+        a.texts.push(text("t1", 3.2, 5.0, [100, 700, 800, 80]));
+        let s = Script {
+            voice: vec![VoiceLine {
+                seg: 0,
+                text: "₱500 lang".into(),
+            }],
+            texts: vec![crate::script::TextLine {
+                id: "t1".into(),
+                text: "Only 50000₮".into(),
+            }],
+        };
+        assert_eq!(currency_review(&a, &s), ["00:03 giá tiền ngoại tệ"]);
+    }
+
+    #[test]
+    fn leftover_on_a_cover_grows_it_and_others_are_added() {
+        let covers = vec![entry(1.0, 3.0, [100, 700, 800, 80])];
+        let on = text("r0-1", 1.2, 3.0, [110, 700, 790, 85]);
+        let again = text("r0-2", 1.0, 2.9, [100, 705, 800, 80]);
+        let elsewhere = text("r0-3", 1.0, 3.0, [100, 100, 300, 80]);
+        let later = text("r0-4", 6.0, 8.0, [100, 700, 800, 80]);
+        let fixes = plan_fixes(&covers, &[on, again, elsewhere.clone(), later.clone()]);
+        assert_eq!(fixes, [Fix::Grow(0), Fix::Add(elsewhere), Fix::Add(later)]);
+    }
+
+    #[test]
+    fn overlaps_and_growth() {
+        assert!((time_iou((0.0, 2.0), (1.0, 3.0)) - 1.0 / 3.0).abs() < 1e-9);
+        assert_eq!(time_iou((0.0, 1.0), (2.0, 3.0)), 0.0);
+        assert!((box_iou([0, 0, 100, 100], [50, 0, 100, 100]) - 1.0 / 3.0).abs() < 1e-9);
+        assert_eq!(grow([100, 100, 500, 100], 0.04), [90, 98, 520, 104]);
+        assert_eq!(grow([0, 0, 1000, 1000], 0.04), [0, 0, 1000, 1000]);
+    }
+
+    #[test]
+    fn verify_texts_get_ids_of_their_own_and_kept_ones_go() {
+        let mut found = analysis();
+        let mut kept = text("t1", 0.0, 1.0, [0, 0, 100, 100]);
+        kept.keep = true;
+        found.texts = vec![
+            text("t1", 0.0, 1.0, [0, 0, 100, 100]),
+            kept,
+            text("t2", 1.0, 2.0, [0, 0, 100, 100]),
+        ];
+        let ids: Vec<String> = leftovers(found, 1).into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["r1-1", "r1-2"]);
+    }
+
+    #[test]
+    fn neighbours_in_the_same_box_bound_the_search() {
+        let b = [100, 700, 800, 80];
+        let all = [
+            text("t1", 0.0, 2.0, b),
+            text("t2", 2.5, 4.0, b),
+            text("t3", 3.0, 3.5, [100, 100, 300, 80]),
+            text("t4", 6.0, 8.0, b),
+        ];
+        assert_eq!(neighbour_bounds(&all[1], all.iter(), 10.0), (2.0, 6.0));
+        assert_eq!(neighbour_bounds(&all[0], all.iter(), 10.0), (0.0, 2.5));
+        assert_eq!(neighbour_bounds(&all[2], all.iter(), 10.0), (0.0, 10.0));
+    }
+
+    #[test]
+    fn export_size_keeps_the_shape_at_width_1080() {
+        assert_eq!(output_size(720, 1280), (1080, 1920));
+        assert_eq!(output_size(1920, 1080), (1080, 608));
+        assert_eq!(output_size(1080, 1080), (1080, 1080));
+        assert_eq!(output_size(1080, 1350), (1080, 1350));
+        assert_eq!(rate_of("30000/1001"), Some((30000, 1001)));
+        assert_eq!(rate_of("0/0"), None);
+    }
+
+    #[test]
+    fn wav_and_progress_helpers() {
+        let wav = wav_bytes(&[0.0, 1.0, -1.0], 24_000);
+        assert_eq!(wav.len(), 44 + 6);
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(i16::from_le_bytes([wav[46], wav[47]]), i16::MAX);
+        assert_eq!(fraction_of(f32::NAN), 0.0);
+        assert_eq!(fraction_of(f32::INFINITY), 0.0);
+        assert_eq!(fraction_of(1.5), 1.0);
+        assert_eq!(
+            part_of(Path::new("a/b.json")),
+            PathBuf::from("a/b.json.part")
+        );
+        assert_eq!(rgb_of("#0a0B0c"), Some([10, 11, 12]));
+        assert_eq!(rgb_of("white"), None);
+    }
+
+    #[test]
+    fn a_voice_without_an_id_is_refused_before_elevenlabs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, seen) = stand_in(|_, _| refuse());
+        let spec = spec(tmp.path());
+        done(
+            &spec,
+            &[
+                (Step::Download, "not a video".into()),
+                (Step::Analyze, serde_json::to_string(&analysis()).unwrap()),
+                (Step::Script, script("Hello po")),
+                (Step::Isolate, "wav".into()),
+            ],
+        );
+        let mut env = env(tmp.path(), &base);
+        env.profile.voice_female = "TODO pick a voice".into();
+        let (state, _) = run_collecting(&spec, &mut env);
+        match state {
+            JobState::Failed(why) => assert!(why.contains("voice_female"), "{why}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+}
