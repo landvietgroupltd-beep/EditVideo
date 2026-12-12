@@ -1,0 +1,822 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+//! The batch supervisor, in the window's process: a queue of video tabs,
+//! at most `concurrency` workers (`PAO --batch-job <job.json>`, see
+//! `batch_worker`) running at once, their progress lines read back through
+//! one reader thread each, and the lot kept in `<config>/batch.json` so a
+//! restart picks the queue up where it was.
+//!
+//! The supervisor is polled: the window calls [`Supervisor::tick`] on a
+//! timer and redraws the tabs it reports as changed. Nothing here deletes a
+//! project's files.
+
+use std::collections::HashMap;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use concat_batch::download;
+use concat_batch::job::{Gender, JobSpec, JobState, Progress, Source, Step};
+use concat_host::AppDirs;
+use serde::{Deserialize, Serialize};
+
+use crate::prefs::Preferences;
+
+/// The state file, in the config folder.
+const FILE: &str = "batch.json";
+/// The Gemini model used when the settings name none.
+const DEFAULT_MODEL: &str = "gemini-2.5-pro";
+/// Workers at once when the settings name no number.
+const DEFAULT_CONCURRENCY: usize = 3;
+/// The most workers the settings may ask for.
+const MAX_CONCURRENCY: usize = 8;
+/// The environment variable that names a program to run in place of this
+/// executable as the worker; the tests' fake worker.
+const WORKER_VARIABLE: &str = "CONCAT_BATCH_WORKER";
+/// `CREATE_NO_WINDOW`: a worker is a console-less child of a GUI process.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn started_by_default() -> bool {
+    true
+}
+
+/// One video tab.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tab {
+    /// Job id, also the worker's identity.
+    pub id: String,
+    /// What the tab is called, and its folder is named after.
+    pub title: String,
+    /// Where the video comes from.
+    pub source: Source,
+    /// A language profile id.
+    pub language: String,
+    /// Which of the profile's voices reads the script.
+    pub gender: Gender,
+    /// The folder the job works in.
+    pub project_dir: PathBuf,
+    /// Where the job stands.
+    pub state: JobState,
+    /// How far through the running step, 0 to 1.
+    #[serde(default)]
+    pub step_fraction: f32,
+    /// The sales caption, once written.
+    #[serde(default)]
+    pub caption: Option<String>,
+    /// Whether the person has started the tab. A tab added without
+    /// starting waits `Queued` and no worker is given to it.
+    #[serde(default = "started_by_default")]
+    pub started: bool,
+}
+
+/// A tab whose state, progress or caption changed in a tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabChange {
+    /// The tab's id.
+    pub id: String,
+}
+
+/// `batch.json`.
+#[derive(Serialize, Deserialize, Default)]
+struct Saved {
+    tabs: Vec<Tab>,
+}
+
+/// What the reader threads and fetch threads tell the supervisor.
+enum Event {
+    Progress {
+        id: String,
+        serial: u64,
+        progress: Progress,
+    },
+    Fetched {
+        id: String,
+        serial: u64,
+        result: Result<String, String>,
+    },
+}
+
+/// A running worker process.
+struct Worker {
+    child: Child,
+    serial: u64,
+}
+
+/// A page-source download under way.
+struct Fetch {
+    serial: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+/// The queue and its workers.
+pub struct Supervisor {
+    config: PathBuf,
+    root: PathBuf,
+    concurrency: usize,
+    gemini_model: String,
+    worker_program: Option<PathBuf>,
+    /// Arguments in place of `--batch-job <job.json>`; the tests' sleeper.
+    worker_args: Option<Vec<std::ffi::OsString>>,
+    tabs: Vec<Tab>,
+    workers: HashMap<String, Worker>,
+    fetches: HashMap<String, Fetch>,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    serial: u64,
+}
+
+impl Supervisor {
+    /// Reads `<config>/batch.json` and the settings. Tabs found `Running`
+    /// become `Queued`, so they resume where their marker files say.
+    pub fn load(dirs: &AppDirs) -> Supervisor {
+        let prefs = Preferences::load(dirs);
+        let root = prefs.batch_dir.clone().unwrap_or_else(default_root);
+        let concurrency = prefs
+            .batch_concurrency
+            .map_or(DEFAULT_CONCURRENCY, usize::from)
+            .clamp(1, MAX_CONCURRENCY);
+        let model = prefs
+            .gemini_model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+        Supervisor::with(dirs.config.clone(), root, concurrency, model)
+    }
+
+    fn with(config: PathBuf, root: PathBuf, concurrency: usize, model: String) -> Supervisor {
+        let mut tabs = match std::fs::read(config.join(FILE)) {
+            Ok(bytes) => serde_json::from_slice::<Saved>(&bytes)
+                .map(|s| s.tabs)
+                .unwrap_or_else(|e| {
+                    log::warn!("batch: {FILE} did not read: {e}");
+                    Vec::new()
+                }),
+            Err(_) => Vec::new(),
+        };
+        for tab in &mut tabs {
+            if matches!(tab.state, JobState::Running(_)) {
+                tab.state = JobState::Queued;
+            }
+        }
+        let (tx, rx) = channel();
+        Supervisor {
+            config,
+            root,
+            concurrency,
+            gemini_model: model,
+            worker_program: std::env::var_os(WORKER_VARIABLE).map(PathBuf::from),
+            worker_args: None,
+            tabs,
+            workers: HashMap::new(),
+            fetches: HashMap::new(),
+            tx,
+            rx,
+            serial: 0,
+        }
+    }
+
+    /// The tabs, in the order they were added.
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    /// Adds one tab per source and returns their ids. With `start` they
+    /// are handed to workers as slots free up.
+    pub fn add(
+        &mut self,
+        sources: Vec<Source>,
+        language: &str,
+        gender: Gender,
+        start: bool,
+    ) -> Vec<String> {
+        let mut ids = Vec::new();
+        for source in sources {
+            let title = title_of(&source);
+            let taken =
+                |path: &Path| path.exists() || self.tabs.iter().any(|t| t.project_dir == path);
+            let project_dir = project_dir_for(&self.root, &title, &taken);
+            self.serial += 1;
+            let id = format!("{:x}-{:x}", unix_millis(), self.serial);
+            self.tabs.push(Tab {
+                id: id.clone(),
+                title,
+                source,
+                language: language.to_owned(),
+                gender,
+                project_dir,
+                state: JobState::Queued,
+                step_fraction: 0.0,
+                caption: None,
+                started: start,
+            });
+            ids.push(id);
+        }
+        self.save();
+        ids
+    }
+
+    /// Lets the tab have a worker: a tab that was only added, or one that
+    /// stopped, goes to the queue. A running or finished tab is left alone.
+    pub fn start(&mut self, id: &str) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        match tab.state {
+            JobState::Queued => tab.started = true,
+            JobState::NeedsSource | JobState::Failed(_) | JobState::Cancelled => {
+                tab.started = true;
+                tab.state = JobState::Queued;
+                tab.step_fraction = 0.0;
+            }
+            _ => return,
+        }
+        self.save();
+    }
+
+    /// Stops the tab's worker (and what it started) and marks it
+    /// `Cancelled`. A tab that already finished is left as it is.
+    pub fn cancel(&mut self, id: &str) {
+        self.stop_work(id);
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        if matches!(tab.state, JobState::Queued | JobState::Running(_)) {
+            tab.state = JobState::Cancelled;
+            self.save();
+        }
+    }
+
+    /// Drops the tab and kills its worker. Its files stay on disk.
+    pub fn close(&mut self, id: &str) {
+        self.stop_work(id);
+        self.tabs.retain(|t| t.id != id);
+        self.save();
+    }
+
+    /// For a tab whose link needs the page's source: takes the first
+    /// video link in `html`, downloads it on a background thread into the
+    /// job's `source.mp4` (the worker skips its Download step when that
+    /// exists), and requeues the tab with `Source::Url(first)`.
+    pub fn retry_with_source(&mut self, id: &str, html: &str) -> Result<(), String> {
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or("no such tab")?;
+        if self.workers.contains_key(id) || self.fetches.contains_key(id) {
+            return Err("the tab is busy".into());
+        }
+        let url = download::video_urls_in_source(html)
+            .into_iter()
+            .next()
+            .ok_or("no video link in that page source")?;
+        let folder = tab.project_dir.join("batch");
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        tab.state = JobState::Running(Step::Download);
+        tab.step_fraction = 0.0;
+        tab.started = true;
+        self.serial += 1;
+        let serial = self.serial;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.fetches.insert(
+            id.to_owned(),
+            Fetch {
+                serial,
+                cancel: Arc::clone(&cancel),
+            },
+        );
+        let tx = self.tx.clone();
+        let id = id.to_owned();
+        std::thread::spawn(move || {
+            let out = folder.join(Step::Download.file());
+            let result = download::fetch_url(&url, &out, &cancel).map(|()| url);
+            let _ = tx.send(Event::Fetched { id, serial, result });
+        });
+        self.save();
+        Ok(())
+    }
+
+    /// One turn of the loop: reads what the workers said, reaps the ones
+    /// that exited, starts queued tabs while fewer than `concurrency`
+    /// workers run, and saves `batch.json` when anything changed.
+    pub fn tick(&mut self) -> Vec<TabChange> {
+        let mut changed: Vec<String> = Vec::new();
+        let note = |id: &str, changed: &mut Vec<String>| {
+            if !changed.iter().any(|c| c == id) {
+                changed.push(id.to_owned());
+            }
+        };
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Event::Progress {
+                    id,
+                    serial,
+                    progress,
+                } => {
+                    if self.workers.get(&id).is_some_and(|w| w.serial == serial)
+                        && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                    {
+                        tab.state = JobState::Running(progress.step);
+                        tab.step_fraction = progress.fraction.clamp(0.0, 1.0);
+                        note(&id, &mut changed);
+                    }
+                }
+                Event::Fetched { id, serial, result } => {
+                    if self.fetches.get(&id).is_some_and(|f| f.serial == serial) {
+                        self.fetches.remove(&id);
+                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                            match result {
+                                Ok(url) => {
+                                    tab.source = Source::Url(url);
+                                    tab.state = JobState::Queued;
+                                }
+                                Err(message) => {
+                                    log::warn!(
+                                        "batch: tab {id}: download from page source: {message}"
+                                    );
+                                    tab.state = JobState::Failed(message);
+                                }
+                            }
+                            note(&id, &mut changed);
+                        }
+                    }
+                }
+            }
+        }
+
+        let exited: Vec<(String, Option<i32>)> = self
+            .workers
+            .iter_mut()
+            .filter_map(|(id, worker)| match worker.child.try_wait() {
+                Ok(Some(status)) => Some((id.clone(), status.code())),
+                Ok(None) => None,
+                Err(_) => Some((id.clone(), None)),
+            })
+            .collect();
+        for (id, code) in exited {
+            self.workers.remove(&id);
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                finish(tab, code);
+                note(&id, &mut changed);
+            }
+        }
+
+        let queued: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.started && t.state == JobState::Queued)
+            .map(|t| t.id.clone())
+            .collect();
+        for id in queued {
+            if self.workers.len() >= self.concurrency {
+                break;
+            }
+            if self.fetches.contains_key(&id) {
+                continue;
+            }
+            if let Err(message) = self.spawn(&id) {
+                log::warn!("batch: tab {id}: {message}");
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.state = JobState::Failed(message);
+                }
+            }
+            note(&id, &mut changed);
+        }
+
+        if !changed.is_empty() {
+            self.save();
+        }
+        changed.into_iter().map(|id| TabChange { id }).collect()
+    }
+
+    /// Writes the tab's `job.json` and starts its worker.
+    fn spawn(&mut self, id: &str) -> Result<(), String> {
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or("no such tab")?;
+        let spec = JobSpec {
+            id: tab.id.clone(),
+            source: tab.source.clone(),
+            language: tab.language.clone(),
+            gender: tab.gender,
+            project_dir: tab.project_dir.clone(),
+            gemini_model: self.gemini_model.clone(),
+        };
+        let folder = tab.project_dir.join("batch");
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let job = folder.join("job.json");
+        let text = serde_json::to_string_pretty(&spec).map_err(|e| e.to_string())?;
+        std::fs::write(&job, text).map_err(|e| format!("{}: {e}", job.display()))?;
+        // A result left by an earlier run is not this run's.
+        let _ = std::fs::remove_file(folder.join(crate::batch_worker::RESULT_FILE));
+
+        let program = match &self.worker_program {
+            Some(program) => program.clone(),
+            None => std::env::current_exe().map_err(|e| format!("current exe: {e}"))?,
+        };
+        let mut command = Command::new(program);
+        match &self.worker_args {
+            Some(args) => command.args(args),
+            None => command.arg("--batch-job").arg(&job),
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Its own process group, so a cancel can take its children too.
+            command.process_group(0);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("could not start the worker: {e}"))?;
+        self.serial += 1;
+        let serial = self.serial;
+        if let Some(stdout) = child.stdout.take() {
+            let tx = self.tx.clone();
+            let id = id.to_owned();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if let Some(progress) = Progress::parse(&line) {
+                        let event = Event::Progress {
+                            id: id.clone(),
+                            serial,
+                            progress,
+                        };
+                        if tx.send(event).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        tab.state = JobState::Running(Step::Download);
+        tab.step_fraction = 0.0;
+        self.workers.insert(id.to_owned(), Worker { child, serial });
+        Ok(())
+    }
+
+    /// Kills the tab's worker and its children, and abandons its fetch.
+    fn stop_work(&mut self, id: &str) {
+        if let Some(fetch) = self.fetches.remove(id) {
+            fetch.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(mut worker) = self.workers.remove(id) {
+            kill_tree(&mut worker.child);
+        }
+    }
+
+    fn save(&self) {
+        let saved = Saved {
+            tabs: self.tabs.clone(),
+        };
+        let Ok(text) = serde_json::to_string_pretty(&saved) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&self.config);
+        let path = self.config.join(FILE);
+        let part = self.config.join(format!("{FILE}.part"));
+        let written = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &path));
+        if let Err(e) = written {
+            log::warn!("batch: could not save {}: {e}", path.display());
+        }
+    }
+}
+
+impl Drop for Supervisor {
+    /// Workers do not outlive the window; the tabs they were on are saved
+    /// as they were and resume as `Queued` at the next start.
+    fn drop(&mut self) {
+        for fetch in self.fetches.values() {
+            fetch.cancel.store(true, Ordering::Relaxed);
+        }
+        for (_, mut worker) in self.workers.drain() {
+            kill_tree(&mut worker.child);
+        }
+    }
+}
+
+/// Sets the tab's final state from what its worker left: `result.json` is
+/// the word, the exit code the fallback.
+fn finish(tab: &mut Tab, code: Option<i32>) {
+    let result = std::fs::read(
+        tab.project_dir
+            .join("batch")
+            .join(crate::batch_worker::RESULT_FILE),
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<JobState>(&bytes).ok());
+    tab.state = result.unwrap_or_else(|| match code {
+        Some(crate::batch_worker::EXIT_DONE) => JobState::Done,
+        Some(crate::batch_worker::EXIT_NEEDS_SOURCE) => JobState::NeedsSource,
+        Some(code) => JobState::Failed(format!("the worker exited with code {code}")),
+        None => JobState::Failed("the worker ended without an exit code".into()),
+    });
+    if matches!(tab.state, JobState::Done | JobState::NeedsReview(_)) {
+        tab.step_fraction = 1.0;
+        tab.caption =
+            std::fs::read_to_string(tab.project_dir.join("batch").join(Step::Caption.file())).ok();
+    }
+}
+
+/// Ends `child` and everything it started (yt-dlp, ffmpeg).
+///
+/// Windows: `taskkill /T /F /PID`, which walks the process tree. A Job
+/// Object would also catch the case of the window itself dying, but needs
+/// unsafe FFI and a new dependency; `taskkill` ships with Windows, and the
+/// worker's own children are short-lived, so the tree walk is enough.
+/// Elsewhere the worker is its own process group (see `spawn`) and the
+/// group gets SIGKILL.
+fn kill_tree(child: &mut Child) {
+    let pid = child.id();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The folder jobs live in unless the settings name one: `PAO Batch` in
+/// the person's Videos, else home.
+fn default_root() -> PathBuf {
+    dirs::video_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PAO Batch")
+}
+
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+/// A tab's first name, from its source: the file's name, or the last part
+/// of the link's path.
+fn title_of(source: &Source) -> String {
+    let raw = match source {
+        Source::File(path) => path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        Source::Url(url) => url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    if raw.is_empty() { "Video".into() } else { raw }
+}
+
+/// `root/<title>` with `title` made safe as a folder name, and ` (2)`,
+/// ` (3)` and so on appended until `taken` says the folder is free.
+pub fn project_dir_for(root: &Path, title: &str, taken: &dyn Fn(&Path) -> bool) -> PathBuf {
+    let mut name: String = title
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    name = name.trim().trim_end_matches('.').trim().to_owned();
+    if name.chars().count() > 80 {
+        name = name
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+    }
+    if name.is_empty() {
+        name = "Video".into();
+    }
+    let first = root.join(&name);
+    if !taken(&first) {
+        return first;
+    }
+    (2..)
+        .map(|n| root.join(format!("{name} ({n})")))
+        .find(|path| !taken(path))
+        .unwrap_or(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh empty folder under the system's temp, gone with the test.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let path = std::env::temp_dir().join(format!(
+                "pao-batch-test-{name}-{}-{}",
+                std::process::id(),
+                unix_millis()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A program and arguments that sleep for a while.
+    fn fake_worker() -> (PathBuf, Vec<std::ffi::OsString>) {
+        #[cfg(windows)]
+        {
+            let args = ["-NoProfile", "-Command", "Start-Sleep 60"];
+            ("powershell.exe".into(), args.map(Into::into).to_vec())
+        }
+        #[cfg(unix)]
+        {
+            ("sh".into(), vec!["-c".into(), "sleep 60".into()])
+        }
+    }
+
+    fn supervisor(scratch: &Scratch, concurrency: usize) -> Supervisor {
+        let mut s = Supervisor::with(
+            scratch.0.join("config"),
+            scratch.0.join("root"),
+            concurrency,
+            "gemini-2.5-pro".into(),
+        );
+        let (program, args) = fake_worker();
+        s.worker_program = Some(program);
+        s.worker_args = Some(args);
+        s
+    }
+
+    fn links(n: usize) -> Vec<Source> {
+        (0..n)
+            .map(|i| Source::Url(format!("https://fb.watch/v{i}")))
+            .collect()
+    }
+
+    fn running(s: &Supervisor) -> usize {
+        s.tabs()
+            .iter()
+            .filter(|t| matches!(t.state, JobState::Running(_)))
+            .count()
+    }
+
+    #[test]
+    fn same_name_gets_distinct_folder() {
+        let root = Path::new("/r");
+        let made = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let dir = project_dir_for(root, "Sale: 50%?", &|p| {
+                made.borrow().iter().any(|m| m == p)
+            });
+            made.borrow_mut().push(dir.clone());
+            got.push(dir);
+        }
+        assert_eq!(got[0], root.join("Sale_ 50%_"));
+        assert_eq!(got[1], root.join("Sale_ 50%_ (2)"));
+        assert_eq!(got[2], root.join("Sale_ 50%_ (3)"));
+    }
+
+    #[test]
+    fn concurrency_limit_respected() {
+        let scratch = Scratch::new("limit");
+        let mut s = supervisor(&scratch, 3);
+        let ids = s.add(links(5), "ph", Gender::Female, true);
+        assert_eq!(ids.len(), 5);
+        let changes = s.tick();
+        assert_eq!(running(&s), 3);
+        assert_eq!(changes.len(), 3);
+        assert_eq!(
+            s.tabs()
+                .iter()
+                .filter(|t| t.state == JobState::Queued)
+                .count(),
+            2
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        s.tick();
+        let states: Vec<_> = s.tabs().iter().map(|t| t.state.clone()).collect();
+        assert_eq!(running(&s), 3, "workers died before the cancel: {states:?}");
+        // Cancelling one frees a slot for the next queued tab.
+        s.cancel(&ids[0]);
+        assert_eq!(s.tabs()[0].state, JobState::Cancelled);
+        s.tick();
+        let states: Vec<_> = s.tabs().iter().map(|t| t.state.clone()).collect();
+        assert_eq!(running(&s), 3, "{states:?}");
+        // The job file the worker is given exists.
+        assert!(s.tabs()[1].project_dir.join("batch/job.json").exists());
+    }
+
+    #[test]
+    fn tabs_not_started_get_no_worker() {
+        let scratch = Scratch::new("idle");
+        let mut s = supervisor(&scratch, 3);
+        let ids = s.add(links(1), "ph", Gender::Male, false);
+        s.tick();
+        assert_eq!(running(&s), 0);
+        s.start(&ids[0]);
+        s.tick();
+        assert_eq!(running(&s), 1);
+    }
+
+    #[test]
+    fn running_tabs_resume_as_queued_after_reload() {
+        let scratch = Scratch::new("reload");
+        {
+            let mut s = supervisor(&scratch, 3);
+            s.add(links(2), "ph", Gender::Female, true);
+            s.tick();
+            assert_eq!(running(&s), 2);
+        }
+        let s = supervisor(&scratch, 3);
+        assert_eq!(s.tabs().len(), 2);
+        assert!(s.tabs().iter().all(|t| t.state == JobState::Queued));
+    }
+
+    #[test]
+    fn close_never_deletes_files() {
+        let scratch = Scratch::new("close");
+        let mut s = supervisor(&scratch, 3);
+        let ids = s.add(links(1), "ph", Gender::Female, true);
+        s.tick();
+        let marker = s.tabs()[0].project_dir.join("batch/source.mp4");
+        std::fs::write(&marker, b"video").unwrap();
+        let dir = s.tabs()[0].project_dir.clone();
+        s.close(&ids[0]);
+        assert!(s.tabs().is_empty());
+        assert!(marker.exists());
+        assert!(dir.join("batch/job.json").exists());
+        assert!(s.workers.is_empty());
+    }
+
+    #[test]
+    fn exit_reads_result_then_exit_code() {
+        let scratch = Scratch::new("finish");
+        let dir = scratch.0.join("p");
+        std::fs::create_dir_all(dir.join("batch")).unwrap();
+        let mut tab = Tab {
+            id: "t".into(),
+            title: "t".into(),
+            source: Source::File("a.mp4".into()),
+            language: "ph".into(),
+            gender: Gender::Male,
+            project_dir: dir.clone(),
+            state: JobState::Running(Step::Export),
+            step_fraction: 0.4,
+            caption: None,
+            started: true,
+        };
+        finish(&mut tab, Some(1));
+        assert!(matches!(tab.state, JobState::Failed(_)));
+        finish(&mut tab, Some(2));
+        assert_eq!(tab.state, JobState::NeedsSource);
+        std::fs::write(dir.join("batch/caption.txt"), "Buy now").unwrap();
+        std::fs::write(
+            dir.join("batch/result.json"),
+            serde_json::to_string(&JobState::NeedsReview(vec!["x".into()])).unwrap(),
+        )
+        .unwrap();
+        finish(&mut tab, Some(0));
+        assert_eq!(tab.state, JobState::NeedsReview(vec!["x".into()]));
+        assert_eq!(tab.caption.as_deref(), Some("Buy now"));
+    }
+}

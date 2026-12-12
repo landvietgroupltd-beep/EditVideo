@@ -25,6 +25,7 @@ use std::cmp::Reverse;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+#[cfg(unix)]
 use std::time::Duration;
 
 /// The program's file name on this platform.
@@ -49,6 +50,7 @@ const EXTENSION_PREFIX: &str = "anthropic.claude-code-";
 const NATIVE_BINARY: &str = "resources/native-binary";
 
 /// How long the shell may take to answer.
+#[cfg(unix)]
 const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the shell is asked: where `claude` is, and its `PATH`, each after
@@ -261,7 +263,9 @@ fn login_shell() -> Option<PathBuf> {
     if let Some(appdata) = std::env::var_os("APPDATA") {
         dirs.push(PathBuf::from(appdata).join("npm"));
     }
-    windows_candidates(&dirs).into_iter().find(|path| is_executable(path))
+    windows_candidates(&dirs)
+        .into_iter()
+        .find(|path| is_executable(path))
 }
 
 /// Where `claude.exe` may be for each folder of `dirs`: in it, or inside

@@ -31,6 +31,7 @@ mod ui {
     slint::include_modules!();
 }
 
+pub mod batch;
 mod batch_volume;
 pub mod batch_worker;
 mod chips;
