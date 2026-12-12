@@ -6,6 +6,7 @@
 
 pub mod analysis;
 pub mod download;
+pub mod fit;
 pub mod gemini;
 pub mod job;
 pub mod lang;
