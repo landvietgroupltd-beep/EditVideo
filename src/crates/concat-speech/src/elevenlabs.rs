@@ -165,15 +165,27 @@ fn complaint(said: &str) -> (String, String) {
     (status, message)
 }
 
+/// A voice to read in: ElevenLabs' id for it, the language code and the
+/// model the read is asked for.
+pub struct Voice<'a> {
+    /// ElevenLabs' id for the voice.
+    pub voice_id: &'a str,
+    /// The language the read is asked for, such as `fil`.
+    pub language_code: &'a str,
+    /// The ElevenLabs model that reads, such as `eleven_v3`.
+    pub model_id: &'a str,
+}
+
 /// One request: `text` read in ElevenLabs' `voice` at `speed`, the PCM's
 /// bytes.
 fn request(
     endpoint: &str,
     key: &str,
-    voice: &str,
+    voice: &Voice,
     speed: f32,
     text: &str,
 ) -> Result<Vec<u8>, ReadError> {
+    let voice_id = voice.voice_id;
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(120))
@@ -182,13 +194,13 @@ fn request(
     let speed = (f64::from(speed) * 100.0).round() / 100.0;
     let body = serde_json::json!({
         "text": text,
-        "model_id": API_MODEL,
-        "language_code": "mn",
+        "model_id": voice.model_id,
+        "language_code": voice.language_code,
         "voice_settings": { "speed": speed },
     });
     let reply = agent
         .post(&format!(
-            "{endpoint}/{voice}?output_format=pcm_{SAMPLE_RATE}"
+            "{endpoint}/{voice_id}?output_format=pcm_{SAMPLE_RATE}"
         ))
         .set("xi-api-key", key)
         .set("Content-Type", "application/json")
@@ -210,7 +222,11 @@ fn request(
         Err(ureq::Error::Status(code, reply)) => {
             let said = reply.into_string().unwrap_or_default();
             let (status, message) = complaint(&said);
+            let missing = status == "voice_not_found" || said.contains("voice_not_found");
             Err(ReadError::Other(match (code, status.as_str()) {
+                _ if missing || code == 404 => format!(
+                    "ElevenLabs voice {voice_id} not found: add it to My Voices in ElevenLabs"
+                ),
                 (_, "quota_exceeded") => {
                     "ElevenLabs says the account has no characters left this month".to_owned()
                 }
@@ -240,10 +256,28 @@ pub fn speak_at(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Vec<f32>, ReadError> {
+    let voice_id = voice_of(id).ok_or_else(|| format!("voice {id} is not an ElevenLabs voice"))?;
+    let voice = Voice {
+        voice_id,
+        language_code: "mn",
+        model_id: API_MODEL,
+    };
+    speak_voice(endpoint, text, &voice, speed, cancel, progress)
+}
+
+/// Reads `text` in `voice` (any language, any model) at `speed`, a piece at
+/// a time, against `endpoint`: mono samples at [`SAMPLE_RATE`].
+pub fn speak_voice(
+    endpoint: &str,
+    text: &str,
+    voice: &Voice,
+    speed: f32,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Vec<f32>, ReadError> {
     let key = key().ok_or_else(|| {
         ReadError::Other("ElevenLabs needs your API key: paste it in Settings > Speech".to_owned())
     })?;
-    let voice = voice_of(id).ok_or_else(|| format!("voice {id} is not an ElevenLabs voice"))?;
     let pieces = chunks(text);
     if pieces.is_empty() {
         return Err("nothing to say: the text is empty".into());
@@ -431,6 +465,60 @@ mod tests {
             // Asked for 1.5, read at the fastest ElevenLabs reads.
             assert_eq!(body["voice_settings"]["speed"].as_f64(), Some(1.2));
         }
+    }
+
+    #[test]
+    fn speak_voice_sends_language_and_model() {
+        let _gate = GATE.lock().unwrap();
+        set_key("sk_secret");
+        let (endpoint, server) = stand_in(200, "", 1);
+        let cancel = AtomicBool::new(false);
+        let voice = Voice {
+            voice_id: "XyQ3jGZPaU6opQOfUVJ6",
+            language_code: "fil",
+            model_id: "eleven_v3",
+        };
+        let samples =
+            speak_voice(&endpoint, "Kumusta po.", &voice, 1.0, &cancel, &mut |_| {}).unwrap();
+        let seen = server.join().unwrap();
+        set_key("");
+        assert_eq!(samples.len(), 2400);
+        let (head, body) = &seen[0];
+        assert!(
+            head.starts_with(
+                "POST /v1/text-to-speech/XyQ3jGZPaU6opQOfUVJ6?output_format=pcm_24000 "
+            ),
+            "{head}"
+        );
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["language_code"], "fil");
+        assert_eq!(body["model_id"], "eleven_v3");
+    }
+
+    #[test]
+    fn a_missing_voice_is_said_plainly() {
+        let _gate = GATE.lock().unwrap();
+        set_key("sk_secret");
+        let (endpoint, server) = stand_in(
+            404,
+            r#"{"detail":{"status":"voice_not_found","message":"A voice with the voice_id x was not found."}}"#,
+            1,
+        );
+        let cancel = AtomicBool::new(false);
+        let voice = Voice {
+            voice_id: "XyQ3jGZPaU6opQOfUVJ6",
+            language_code: "fil",
+            model_id: "eleven_v3",
+        };
+        let error =
+            speak_voice(&endpoint, "Kumusta po.", &voice, 1.0, &cancel, &mut |_| {}).unwrap_err();
+        server.join().unwrap();
+        set_key("");
+        let text = error.to_string();
+        assert!(
+            text.contains("voice XyQ3jGZPaU6opQOfUVJ6 not found") && text.contains("My Voices"),
+            "{text}"
+        );
     }
 
     #[test]

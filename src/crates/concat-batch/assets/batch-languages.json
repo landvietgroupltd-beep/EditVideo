@@ -6,7 +6,11 @@
     "gemini_voice_language": "Taglish (Filipino mixed with English)",
     "elevenlabs_language_code": "fil",
     "elevenlabs_model": "eleven_v3",
-    "voice_male": "TODO_MALE",
-    "voice_female": "TODO_FEMALE"
+    "voice_male": "sXmQtIh1TPtty63PTU6Q",
+    "voice_female": "XyQ3jGZPaU6opQOfUVJ6",
+    "_voices": {
+      "voice_male": "Boy Advertising",
+      "voice_female": "Lyn Advertising - Commercial Promo VO"
+    }
   }
 ]
