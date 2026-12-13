@@ -110,6 +110,10 @@ const SCAN_CACHE: usize = 240;
 const GROW_NOTE: &str = "ô chữ đã nới cho vừa chữ mới";
 const NO_ROOM_NOTE: &str = "ô chữ không đủ chỗ để nới";
 const UNMEASURED_NOTE: &str = "không đo được cỡ chữ trong ô";
+/// The editor's files in a project folder that an earlier build left: the
+/// document and the copy kept as it was opened. Build removes them so it
+/// always starts from a new project (see [`Job::create_project`]).
+const PROJECT_FILES: [&str; 2] = ["concat.json", "concat.opened.json"];
 
 /// Why a step did not finish.
 #[derive(Debug)]
@@ -822,8 +826,12 @@ impl Job<'_> {
         )
     }
 
-    /// Creates the project, or opens one a stopped build left and empties
-    /// its timeline.
+    /// Creates the project afresh. What an earlier build left in the folder
+    /// goes first ([`PROJECT_FILES`]): a rerun from the Voice step writes
+    /// new voice files under the same `batch/vo/N.wav` paths, and a bin
+    /// that already holds a path keeps the length it was probed at, which
+    /// cut every new line to the old one's length. A project that still
+    /// cannot be created is opened and its timeline emptied.
     fn create_project(&mut self, video: VideoSettings) -> Done {
         let dir = &self.spec.project_dir;
         let location = dir
@@ -834,6 +842,24 @@ impl Job<'_> {
         let name = self.name();
         let project = self.project();
         let api = &mut self.env.api;
+        // A session this API still holds on the folder goes, unsaved, so
+        // nothing of the old project is written back over the new one. Not
+        // open is the usual answer and nothing to stop for.
+        let _ = call(
+            api,
+            Request::ProjectClose {
+                path: project.clone(),
+                save: false,
+            },
+        );
+        for stale in PROJECT_FILES {
+            let path = dir.join(stale);
+            match std::fs::remove_file(&path) {
+                Ok(()) => log::info!("removed {} an earlier build left", path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Stop::Failed(format!("{}: {e}", path.display()))),
+            }
+        }
         let create = Request::ProjectCreate {
             location,
             name,
@@ -842,7 +868,7 @@ impl Job<'_> {
         let Err(refused) = call(api, create) else {
             return Ok(());
         };
-        log::info!("reopening the project a stopped build left ({refused})");
+        log::info!("the project could not be made afresh ({refused}); reopening it");
         let view = view_of(call(
             api,
             Request::ProjectOpen {
@@ -3177,6 +3203,83 @@ mod tests {
         assert!(!batch.join("draft.mp4").exists());
         // No request reached the AI.
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A job rerun from the Voice step: the new `vo/0.wav` is longer than
+    /// the one the first build placed, under the same path. Build starts
+    /// from a new project, so the line goes in at its new length, not at the
+    /// length the old project's bin probed.
+    #[test]
+    fn a_rebuild_places_a_replaced_voice_at_its_new_length() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = spec(tmp.path());
+        let batch = spec.project_dir.join("batch");
+        std::fs::create_dir_all(batch.join("vo")).unwrap();
+        let voice = batch.join("vo").join("0.wav");
+        let rate = elevenlabs::SAMPLE_RATE;
+        let wav_of = |seconds: usize| wav_bytes(&vec![0.0; seconds * rate as usize], rate);
+        std::fs::write(&voice, wav_of(1)).unwrap();
+        let mut env = env(tmp.path(), "http://127.0.0.1:9");
+        let mut report = |_: Progress| {};
+        let mut job = Job {
+            spec: &spec,
+            env: &mut env,
+            report: &mut report,
+            batch: batch.clone(),
+        };
+        let project = job.project();
+        let video = VideoSettings::default();
+
+        // The first build: the one-second line placed, saved, and the
+        // project let go as the process ends.
+        job.create_project(video).unwrap();
+        let api = &mut job.env.api;
+        let media = import(api, &project, &voice).unwrap();
+        add_clip(api, &project, &media, 0.0).unwrap();
+        save(api, &project).unwrap();
+        call(
+            api,
+            Request::ProjectClose {
+                path: project.clone(),
+                save: false,
+            },
+        )
+        .unwrap();
+        assert!(spec.project_dir.join("concat.json").is_file());
+
+        // The voice is read again, three seconds long, to the same file,
+        // and Build runs again.
+        std::fs::write(&voice, wav_of(3)).unwrap();
+        job.create_project(video).unwrap();
+        let api = &mut job.env.api;
+        let media = import(api, &project, &voice).unwrap();
+        let clip = add_clip(api, &project, &media, 0.0).unwrap();
+        let view = view_of(
+            call(
+                api,
+                Request::ProjectGet {
+                    path: project.clone(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // Nothing of the old project's bin is left.
+        assert_eq!(view.project.media.len(), 1, "{:?}", view.project.media);
+        let length = view
+            .project
+            .media
+            .iter()
+            .find(|m| m.id == media)
+            .and_then(|m| m.duration)
+            .unwrap();
+        assert!(
+            (length - 3.0).abs() < 0.05,
+            "the new voice is placed as {length} s long, not 3 s"
+        );
+        let clips = &view.project.active().clips;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].id, clip);
     }
 
     /// One second of sound per word, and the rewrite's answers by segment;
