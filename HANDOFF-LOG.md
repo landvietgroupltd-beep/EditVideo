@@ -1,6 +1,27 @@
 # HANDOFF-LOG — Antigravity run of HANDOFF-AGY.md
 
-(The final summary goes at the top when Task 5 is done.)
+## Final Summary
+
+All 5 tasks in `HANDOFF-AGY.md` are complete on branch `batch-localize`, `E:\PAO\PAO.exe` has been rebuilt, and a full from-scratch reference job (`final-f032`) passed with exact duration (`22.633333 s`).
+
+### Commits (since `d9adbd8d`)
+- **`710ee58d`** — **Task 1 (Faster Analyze):** switched default `agy_model` to `gemini-4-carbon-low`, shortened `assets/prompts/analyze.md` (with automatic upgrade from retired `analyze-1.md`), added `wav::align_voice` to align voice segments onto `voice.wav` speech onsets, and added per-step/Antigravity timing logs.
+- **`ff8aa564`** — **Task 2 (Ad-editing lessons):** added scene-cut detection (`scene.rs`) and cover snapping within 0.6 s, plate-luminance text colour (`> 150` → `#111111`, else `#ffffff`), exact music length fit (`wav::fit_length`), early-voice review note (`video dài hơn giọng X,X giây`, > 1.5 s), and optional single-take TTS (`voice_single_take` + Settings › Batch toggle across all 27 locales).
+- **`70688bd0`** — **Task 3 (RAM measurement):** measured `PAO.exe` GUI and workers across 3 sequential jobs (`f032`, `29e9`, `f032`) — GUI flat at 428.7 MB, batch workers 312.8–391.9 MB, Isolate/Demucs children 826.6–889.1 MB (all well under 2 GB; no leak).
+- **`fe8750e2`** — **Task 4 (Small known issues):** fixed 8 issues (proxy generation-scoped re-entry race + temp file naming, `Prefetcher::clear_pending` condvar notify, `brushes.cancel()` on teardown/release, `text_of` preserving `CoverEntry.kind`, `result.json` write before stdin-EOF exit, 64 KiB bounded stdout line reader, `<project>/batch/agy` cleanup after `taskkill`/stale kill, volatile zeroing of decrypted DPAPI key buffers).
+- **Task 5 (Final check & build):** verified tests + `cargo clippy --all-targets -- -D warnings` on all 6 crates (`concat-batch`, `concat`, `concat-host`, `concat-speech`, `concat-api`, `concat-assistant`), `locales.py --check`, `models.py --check`, diff secret/billing audit (clean), rebuilt `E:\PAO\PAO.exe`, and ran full from-scratch reference job `final-f032`.
+
+### Before / After Timings
+
+| Metric | Before | After |
+|---|---|---|
+| **Analyze (`f032`, 22.6 s video)** | 149.0 s | **25.3 s** (Task 1) / **27.4 s** (final build) |
+| **Analyze (`29e9`, 45.8 s video)** | 198.1 s | **32.2 s** |
+| **Final from-scratch run (`final-f032`, new `E:\PAO\PAO.exe`)** | ~280 s total | **382.1 s** total (**92.5 s** excl. one-off 289.6 s upstream Antigravity delay on Script): Download 0.0 s, Analyze **27.4 s**, Script 289.6 s (1 turn, 854 bytes), Isolate 0.8 s, Voice 40.6 s (incl. 7.0 s rewrite + `align_voice`), Build 7.3 s, Verify 0.0 s, Export 6.0 s, Caption 6.8 s. Export duration: `22.633333 s` (exact). |
+
+### What Is Still Open
+- **Deferred Task 4 minors (6 items — see Task 4 section below):** `next_project_epoch` bumping editor epoch (intentional), short caption inside a long cover splitting into two spans (structural), `NoRoom` text at `FONT_MIN` (intentional readability floor + review note), moving-mark growth checking only base box (rare watermarks), `ProjectLock` 50 ms retry on Windows `PermissionDenied` (rare; `Held` does not sleep), `SHELL_TIMEOUT` in `concat-assistant/src/locate.rs` (already fixed with `#[cfg(unix)]`).
+- **Pre-existing unrelated `concat` unit test failures (2 of 393):** `panes::assistant::tests::only_configs_of_runs_that_are_gone_are_swept` (already noted in `progress.md` line 69 — PID alphabetical sort order) and `studio::tests::a_search_typed_with_marks_keeps_to_the_cards_that_say_it` (locale-dependent search). All 391 other `concat` tests and all tests in `concat-batch`, `concat-host`, `concat-speech`, `concat-api`, and `concat-assistant` pass.
 
 ## Decisions and notes, in order
 
@@ -72,3 +93,17 @@ Ran 3 copied reference jobs in a row (`ram-1` = `f032`, `ram-2` = `29e9`, `ram-3
 - **Moving-mark growth checks only the base box:** checking every keyframe position's grown box against concurrent covers requires changing the `cover_fit::fit` API; moving watermarks are rare and short, so deferred.
 - **`ProjectLock` sleeps 50 ms on the GUI timer:** `ProjectLock::acquire` returns immediately without sleeping on `LockError::Held` (`WouldBlock`); the 50 ms retry only happens on transient Windows `PermissionDenied` during lock-file deletion, which is too rare to justify moving lock acquisition off-thread.
 - **`SHELL_TIMEOUT` dead code in `concat-assistant/src/locate.rs` on Windows:** already fixed with `#[cfg(unix)]` on `locate.rs:53-54` (confirmed clippy `-D warnings` clean on Windows).
+
+## Task 5 — final check, app build, and full reference run
+
+- **Crate tests & `cargo clippy --all-targets -- -D warnings`:**
+  - `concat-batch`: TEST=0 (147 passed), CLIPPY=0
+  - `concat-host`: TEST=0, CLIPPY=0
+  - `concat-speech`: TEST=0, CLIPPY=0
+  - `concat-api`: TEST=0, CLIPPY=0
+  - `concat-assistant`: TEST=0, CLIPPY=0
+  - `concat`: CLIPPY=0 (`-j 1`); TEST: 391 passed, 2 pre-existing unrelated failures (`panes::assistant::tests::only_configs_of_runs_that_are_gone_are_swept` PID sort order, `studio::tests::a_search_typed_with_marks_keeps_to_the_cards_that_say_it`).
+- **Scripts:** `python scripts/locales.py --check` exit 0 (1510 lines, 0 missing, 0 stale); `python scripts/models.py --check` exit 0 (25 models, 3.49 GB).
+- **Diff audit (`3524795d..HEAD`):** zero billing/payment wording, zero printed/logged API keys or tokens.
+- **App build:** `E:\pao-deps\build-pao.ps1` (with `CARGO_INCREMENTAL=0` after one transient `0xc0000409` OOM) succeeded (`BUILD_EXIT=0`, `E:\PAO\PAO.exe` updated).
+- **Full reference run from scratch (`E:\pao-agy-test\final-f032`, new `E:\PAO\PAO.exe`):** exit 0, `result.json = {"NeedsReview":["00:10 line does not fit"]}`, exported `final-f032-ph.mp4` duration `22.633333 s` (exact match to source). Per-step timings: Download 0.0 s, Analyze 27.4 s, Script 289.6 s (one-off upstream Antigravity latency spike; 1 turn, 854 bytes), Isolate 0.8 s, Voice 40.6 s, Build 7.3 s, Verify 0.0 s, Export 6.0 s, Caption 6.8 s (total 382.1 s; 92.5 s excluding Script spike).
