@@ -35,6 +35,11 @@ export component BatchTextArea inherits Rectangle {
 
     property <string> draft;
     init => { root.draft = root.value; }
+    /// Takes `value` again whatever the focus: a dialog opened anew starts
+    /// from what the caller holds, not from what was last typed.
+    public function reseed() {
+        root.draft = root.value;
+    }
     changed value => {
         if (!input.has-focus) {
             root.draft = root.value;
@@ -97,6 +102,14 @@ export component BatchAddDialog inherits Modal {
     callback add(start: bool);
 
     open: root.data.open;
+    // Opened again after Add or Cancel: the links field starts empty, as
+    // the caller's value is, though it last had the focus.
+    property <bool> shown: root.data.open;
+    changed shown => {
+        if (root.shown) {
+            links.reseed();
+        }
+    }
     title: I18n.t("batch.addVideosTitle");
     glyph: Glyph.film;
     surface-width: 560px;
@@ -112,7 +125,7 @@ export component BatchAddDialog inherits Modal {
             wrap: word-wrap;
         }
 
-        BatchTextArea {
+        links := BatchTextArea {
             height: 120px;
             technical: true;
             value: root.data.links;

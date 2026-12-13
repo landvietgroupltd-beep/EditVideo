@@ -92,7 +92,13 @@ pub struct TabChange {
 #[derive(Serialize, Deserialize, Default)]
 struct Saved {
     tabs: Vec<Tab>,
+    /// Tabs closed from the bar, oldest first; their files are untouched.
+    #[serde(default)]
+    closed: Vec<Tab>,
 }
+
+/// The most closed tabs kept for reopening.
+const MAX_CLOSED: usize = 50;
 
 /// What the reader threads and fetch threads tell the supervisor.
 enum Event {
@@ -134,6 +140,8 @@ pub struct Supervisor {
     /// Arguments in place of `--batch-job <job.json>`; the tests' sleeper.
     worker_args: Option<Vec<std::ffi::OsString>>,
     tabs: Vec<Tab>,
+    /// Tabs closed from the bar, oldest first.
+    closed: Vec<Tab>,
     workers: HashMap<String, Worker>,
     fetches: HashMap<String, Fetch>,
     tx: Sender<Event>,
@@ -163,9 +171,9 @@ impl Supervisor {
     }
 
     fn with(config: PathBuf, root: PathBuf, concurrency: usize, model: String) -> Supervisor {
-        let mut tabs = match std::fs::read(config.join(FILE)) {
+        let (mut tabs, closed) = match std::fs::read(config.join(FILE)) {
             Ok(bytes) => serde_json::from_slice::<Saved>(&bytes)
-                .map(|s| s.tabs)
+                .map(|s| (s.tabs, s.closed))
                 .unwrap_or_else(|e| {
                     // Kept for the person to look at, not written over.
                     let bad = config.join(format!("{FILE}.bad"));
@@ -174,9 +182,9 @@ impl Supervisor {
                         bad.display()
                     );
                     let _ = std::fs::rename(config.join(FILE), bad);
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 }),
-            Err(_) => Vec::new(),
+            Err(_) => (Vec::new(), Vec::new()),
         };
         for tab in &mut tabs {
             if matches!(tab.state, JobState::Running(_)) {
@@ -192,6 +200,7 @@ impl Supervisor {
             worker_program: std::env::var_os(WORKER_VARIABLE).map(PathBuf::from),
             worker_args: None,
             tabs,
+            closed,
             workers: HashMap::new(),
             fetches: HashMap::new(),
             tx,
@@ -219,8 +228,14 @@ impl Supervisor {
         let mut ids = Vec::new();
         for source in sources {
             let title = title_of(&source);
-            let taken =
-                |path: &Path| path.exists() || self.tabs.iter().any(|t| t.project_dir == path);
+            let taken = |path: &Path| {
+                path.exists()
+                    || self
+                        .tabs
+                        .iter()
+                        .chain(&self.closed)
+                        .any(|t| t.project_dir == path)
+            };
             let project_dir = project_dir_for(&self.root, &title, &taken);
             self.serial += 1;
             let id = format!("{:x}-{:x}", unix_millis(), self.serial);
@@ -292,11 +307,41 @@ impl Supervisor {
         }
     }
 
-    /// Drops the tab and kills its worker. Its files stay on disk.
+    /// Drops the tab from the bar and kills its worker. Its files stay on
+    /// disk, and it is kept among the closed tabs to be reopened.
     pub fn close(&mut self, id: &str) {
         self.stop_work(id);
-        self.tabs.retain(|t| t.id != id);
+        if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
+            let mut tab = self.tabs.remove(index);
+            // Nothing runs for a closed tab; reopened, it waits for Start.
+            if matches!(tab.state, JobState::Running(_) | JobState::Queued) {
+                tab.state = JobState::Queued;
+                tab.started = false;
+                tab.step_fraction = 0.0;
+            }
+            self.closed.push(tab);
+            if self.closed.len() > MAX_CLOSED {
+                self.closed.remove(0);
+            }
+        }
         self.save();
+    }
+
+    /// The tabs closed from the bar, oldest first.
+    pub fn closed_tabs(&self) -> &[Tab] {
+        &self.closed
+    }
+
+    /// Puts a closed tab back on the bar, as it was when closed (a running
+    /// one waits, queued, for Start). False when no closed tab has that id.
+    pub fn reopen(&mut self, id: &str) -> bool {
+        let Some(index) = self.closed.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        let tab = self.closed.remove(index);
+        self.tabs.push(tab);
+        self.save();
+        true
     }
 
     /// For a tab whose link needs the page's source: takes the first
@@ -574,6 +619,7 @@ impl Supervisor {
         self.last_save = Instant::now();
         let saved = Saved {
             tabs: self.tabs.clone(),
+            closed: self.closed.clone(),
         };
         let Ok(text) = serde_json::to_string_pretty(&saved) else {
             return;
@@ -919,6 +965,35 @@ mod tests {
         s.start(&ids[0]);
         s.tick();
         assert_eq!(running(&s), 1);
+    }
+
+    #[test]
+    fn closed_tabs_reopen_idle_and_survive_a_restart() {
+        let scratch = Scratch::new("reopen");
+        let mut s = supervisor(&scratch, 3);
+        let ids = s.add(links(2), "ph", Gender::Female, true);
+        s.tick();
+        assert_eq!(running(&s), 2);
+        s.close(&ids[0]);
+        assert_eq!(s.tabs().len(), 1);
+        assert_eq!(s.closed_tabs().len(), 1);
+        assert_eq!(s.closed_tabs()[0].id, ids[0]);
+        drop(s);
+        let mut s = supervisor(&scratch, 3);
+        assert_eq!(s.closed_tabs().len(), 1);
+        assert!(s.reopen(&ids[0]));
+        assert!(!s.reopen(&ids[0]));
+        assert!(s.closed_tabs().is_empty());
+        let tab = s.tabs().iter().find(|t| t.id == ids[0]).unwrap();
+        // It was running: it comes back queued and waits for Start.
+        assert_eq!(tab.state, JobState::Queued);
+        assert!(!tab.started);
+        s.tick();
+        assert_eq!(running(&s), 1);
+        drop(s);
+        let s = supervisor(&scratch, 3);
+        assert_eq!(s.tabs().len(), 2);
+        assert!(s.closed_tabs().is_empty());
     }
 
     #[test]

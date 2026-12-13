@@ -2082,7 +2082,8 @@ impl Studio {
             |data| app.set_relink(data),
         );
         app.set_confirm(self.confirm_data());
-        self.batch.publish(app, models);
+        self.batch
+            .publish(self.session.as_ref().map(|s| s.path()), app, models);
 
         // The speech sheets, and the lists they choose from.
         let transcribers = installed(&self.settings.transcribers);

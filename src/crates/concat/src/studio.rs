@@ -890,6 +890,8 @@ pub struct Models {
     pub batch_files: Rc<VecModel<SharedString>>,
     pub batch_languages: Rc<VecModel<SharedString>>,
     pub batch_review: Rc<VecModel<SharedString>>,
+    /// Closed batch tabs, newest first, for the bar's reopen menu.
+    pub batch_closed: Rc<VecModel<BatchTabData>>,
 }
 
 impl Models {
@@ -978,6 +980,7 @@ impl Models {
             batch_files: Rc::new(VecModel::default()),
             batch_languages: Rc::new(VecModel::default()),
             batch_review: Rc::new(VecModel::default()),
+            batch_closed: Rc::new(VecModel::default()),
         }
     }
 }

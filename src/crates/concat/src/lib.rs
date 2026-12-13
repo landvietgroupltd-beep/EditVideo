@@ -772,6 +772,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         app.set_batch_files(ModelRc::from(models.batch_files.clone()));
         app.set_batch_languages(ModelRc::from(models.batch_languages.clone()));
         app.set_batch_review(ModelRc::from(models.batch_review.clone()));
+        app.set_batch_closed(ModelRc::from(models.batch_closed.clone()));
         editor.set_text_presets(ModelRc::from(models.text_presets.clone()));
         editor.set_style_presets(ModelRc::from(models.style_presets.clone()));
         editor.set_language_presets(ModelRc::from(models.language_presets.clone()));
@@ -2429,6 +2430,12 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         app.on_batch_open_folder(on_window!(|state, tab: SharedString| {
             state.handle(Msg::Batch(BatchMsg::OpenFolder(id(tab))));
         }));
+        app.on_batch_deselect(on_window!(|state| {
+            state.handle(Msg::Batch(BatchMsg::Deselect));
+        }));
+        app.on_batch_reopen(on_window!(|state, tab: SharedString| {
+            state.handle(Msg::Batch(BatchMsg::Reopen(id(tab))));
+        }));
     }
 
     app.on_relink_all(on_window!(|state| {
@@ -3405,7 +3412,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                 match redraw {
                     panes::batch::Redraw::Nothing => {}
                     panes::batch::Redraw::Batch => {
-                        shell.studio.borrow().batch.publish(&app, &shell.models);
+                        let studio = shell.studio.borrow();
+                        let open = studio.session.as_ref().map(|s| s.path());
+                        studio.batch.publish(open, &app, &shell.models);
                     }
                     panes::batch::Redraw::All => {
                         shell.studio.borrow_mut().refresh_art();

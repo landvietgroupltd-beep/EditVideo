@@ -258,6 +258,10 @@ export component App inherits Window {
     property <bool> sheet-open: root.export.open || root.settings.open
         || root.project-sheet.open || root.captions.open || Speech.data.open
         || root.start.composing || root.new-voice.open || root.batch-dialog.open;
+    // The panel taking the editor's place, or giving it back, tears down
+    // whatever held the focus: the keys go back to the window's own.
+    property <bool> batch-shown: root.batch-panel.shown;
+    changed batch-shown => { keys.focus(); }
     changed sheet-open => {
         if (!root.sheet-open) {
             keys.focus();
@@ -792,6 +796,8 @@ export component App inherits Window {
             // The video jobs, under the strip; see batch/.
             if !root.phone && !(Editor.preview-full && !root.on-start): BatchTabBar {
                 tabs: root.batch-tabs;
+                closed: root.batch-closed;
+                reopen(id) => { root.batch-reopen(id); }
                 select(id) => { root.batch-select(id); }
                 close(id) => { root.batch-close(id); }
                 add => { root.batch-open-dialog(); }
@@ -816,6 +822,7 @@ export component App inherits Window {
                 gender-changed(id, index) => { root.batch-tab-gender(id, index); }
                 source-pasted(id, text) => { root.batch-source-pasted(id, text); }
                 use-source(id) => { root.batch-use-source(id); }
+                back => { root.batch-deselect(); }
             }
 
             if root.on-start && !root.batch-panel.shown: StartScreen {
@@ -1180,6 +1187,7 @@ export component App inherits Window {
     in property <[string]> batch-languages;
     in property <[string]> batch-files;
     in property <[string]> batch-review;
+    in property <[BatchTabData]> batch-closed;
     in property <BatchDialogData> batch-dialog;
     in property <BatchPanelData> batch-panel;
     callback batch-open-dialog();
@@ -1199,6 +1207,8 @@ export component App inherits Window {
     callback batch-source-pasted(id: string, text: string);
     callback batch-use-source(id: string);
     callback batch-open-folder(id: string);
+    callback batch-deselect();
+    callback batch-reopen(id: string);
 
     BatchAddDialog {
         inset-top: root.safe-area-insets.top;

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use concat_batch::job::{Gender, JobState, Source, Step};
 use concat_batch::lang::LanguageProfile;
-use concat_host::lock::ProjectLock;
+use concat_host::lock::{LockError, ProjectLock};
 use slint::SharedString;
 
 use crate::batch::{Supervisor, Tab};
@@ -88,6 +88,10 @@ pub enum BatchMsg {
     SourceEdited(String, String),
     UseSource(String),
     OpenFolder(String),
+    /// Back to the editor: no tab chosen.
+    Deselect,
+    /// A closed tab brought back.
+    Reopen(String),
 }
 
 /// The dialog's fields.
@@ -108,14 +112,27 @@ pub struct BatchPane {
     _lock: Option<ProjectLock>,
     /// When the queue was last asked for, while another PAO has it.
     asked: Option<Instant>,
-    /// Another PAO holds the queue.
-    elsewhere: bool,
+    /// Why this process has no queue: another PAO holds it, or its lock
+    /// could not be taken. Empty once it has it.
+    lock_note: String,
     languages: Vec<LanguageProfile>,
     languages_error: String,
     pub dialog: AddDialog,
     selected: Option<String>,
+    /// The project that was open when the tab was chosen (or the tab's own,
+    /// once opened): another opened or closed since unchooses the tab.
+    selected_with: Option<String>,
+    /// The chosen tab's facts read off its folder, so a publish reads no disk.
+    info: Option<Info>,
     /// Page sources pasted, by tab.
     sources: std::collections::HashMap<String, String>,
+}
+
+/// What a chosen tab's folder says: its export and how far it got.
+struct Info {
+    id: String,
+    export: Option<String>,
+    steps: i32,
 }
 
 /// What a tick changed, and so what has to be redrawn.
@@ -195,8 +212,10 @@ impl BatchPane {
             }
             BatchMsg::TabLanguage(id, index) => {
                 let gender = self.tab(&id).map(|tab| tab.gender);
-                if let (Some(profile), Some(gender)) =
-                    (self.languages.get(index.max(0) as usize), gender)
+                let profile = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| self.languages.get(i));
+                if let (Some(profile), Some(gender)) = (profile, gender)
                     && let Some(supervisor) = &mut self.supervisor
                 {
                     supervisor.set_options(&id, &profile.id, gender);
@@ -208,8 +227,14 @@ impl BatchPane {
                     supervisor.set_options(&id, &language, gender_of(index));
                 }
             }
+            // The whole box each time, so the size said is what is held;
+            // emptied by its Clear.
             BatchMsg::SourceEdited(id, text) => {
-                self.sources.insert(id, text);
+                if text.is_empty() {
+                    self.sources.remove(&id);
+                } else {
+                    self.sources.insert(id, text);
+                }
             }
             BatchMsg::UseSource(id) => {
                 let html = self.sources.get(&id).cloned().unwrap_or_default();
@@ -230,40 +255,85 @@ impl BatchPane {
                 let Some(tab) = self.tab(&id) else {
                     return;
                 };
-                let target = export_path(&tab.project_dir)
-                    .unwrap_or_else(|| tab.project_dir.to_string_lossy().into_owned());
+                let export = match &self.info {
+                    Some(info) if info.id == id => info.export.clone(),
+                    _ => export_path(&tab.project_dir),
+                };
+                let target =
+                    export.unwrap_or_else(|| tab.project_dir.to_string_lossy().into_owned());
                 if let Err(error) = platform::reveal(&target) {
                     studio.notify(&tf("batch.couldNotOpenFolder", &[&error]), true);
+                }
+            }
+            BatchMsg::Deselect => self.unselect(),
+            BatchMsg::Reopen(id) => {
+                if let Some(supervisor) = &mut self.supervisor
+                    && supervisor.reopen(&id)
+                {
+                    log::info!("batch: tab {id} reopened");
                 }
             }
         }
     }
 
+    fn unselect(&mut self) {
+        self.selected = None;
+        self.selected_with = None;
+        self.info = None;
+    }
+
+    /// Reads the chosen tab's folder again: on choosing it and when its
+    /// state changes, never on a publish.
+    fn refresh_info(&mut self) {
+        self.info = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.tab(id))
+            .map(|tab| Info {
+                id: tab.id.clone(),
+                export: export_path(&tab.project_dir),
+                steps: steps_done(&tab.project_dir),
+            });
+    }
+
+    /// The open project's folder, as the studio has it.
+    fn open_project(studio: &Studio) -> Option<String> {
+        studio.session.as_ref().map(|s| s.path().to_owned())
+    }
+
     /// One turn of the timer: the supervisor's tick, and the project of a
     /// tab that finished while it was the one shown opened in the editor.
     pub fn tick(&mut self, studio: &mut Studio) -> Redraw {
-        let fresh = self.ensure(studio);
+        let mut redraw = if self.ensure(studio) {
+            Redraw::Batch
+        } else {
+            Redraw::Nothing
+        };
+        // Another project opened, or this one closed, since the tab was
+        // chosen: the tab is no longer what the window shows.
+        if self.selected.is_some() && Self::open_project(studio) != self.selected_with {
+            self.unselect();
+            redraw = Redraw::Batch;
+        }
         let Some(supervisor) = &mut self.supervisor else {
-            return if fresh {
-                Redraw::Batch
-            } else {
-                Redraw::Nothing
-            };
+            return redraw;
         };
         let changes = supervisor.tick();
         if changes.is_empty() {
-            return if fresh {
-                Redraw::Batch
-            } else {
-                Redraw::Nothing
-            };
+            return redraw;
         }
-        let finished = self.selected.as_ref().is_some_and(|id| {
-            changes.iter().any(|c| &c.id == id) && self.tab(id).is_some_and(finished)
-        });
-        if finished && let Some(id) = self.selected.clone() {
-            self.open(&id, studio);
-            return Redraw::All;
+        let selected_changed = self
+            .selected
+            .as_ref()
+            .is_some_and(|id| changes.iter().any(|c| &c.id == id));
+        if selected_changed {
+            self.refresh_info();
+            if let Some(id) = self.selected.clone()
+                && self.tab(&id).is_some_and(finished)
+            {
+                self.open(&id, studio);
+                return Redraw::All;
+            }
         }
         Redraw::Batch
     }
@@ -282,13 +352,17 @@ impl BatchPane {
         match ProjectLock::acquire(&folder, "window") {
             Ok(lock) => {
                 self._lock = Some(lock);
-                self.elsewhere = false;
+                self.lock_note.clear();
             }
             Err(error) => {
-                if !self.elsewhere {
-                    log::info!("batch: the queue is held by another PAO ({error}); asking again");
+                let note = match &error {
+                    LockError::Held(_) => t("batch.heldElsewhere"),
+                    LockError::Io(why) => tf("batch.queueLockFailed", &[why]),
+                };
+                if self.lock_note != note {
+                    log::info!("batch: the queue could not be taken ({error}); asking again");
                 }
-                self.elsewhere = true;
+                self.lock_note = note;
                 return false;
             }
         }
@@ -335,7 +409,7 @@ impl BatchPane {
         let language = profile.id.clone();
         let gender = self.dialog.gender.unwrap_or(Gender::Female);
         let Some(supervisor) = &mut self.supervisor else {
-            self.dialog.error = t("batch.heldElsewhere");
+            self.dialog.error = self.lock_note.clone();
             return;
         };
         let count = sources.len();
@@ -349,7 +423,7 @@ impl BatchPane {
 
     fn select(&mut self, id: String, studio: &mut Studio) {
         if self.selected.as_deref() == Some(id.as_str()) {
-            self.selected = None;
+            self.unselect();
             return;
         }
         let Some(tab) = self.tab(&id) else {
@@ -357,6 +431,8 @@ impl BatchPane {
         };
         let done = finished(tab);
         self.selected = Some(id.clone());
+        self.selected_with = Self::open_project(studio);
+        self.refresh_info();
         if done {
             self.open(&id, studio);
         }
@@ -372,7 +448,10 @@ impl BatchPane {
         };
         if let Err(error) = studio.open_project_at(&path) {
             studio.notify(&error, true);
+            self.unselect();
+            return;
         }
+        self.selected_with = Self::open_project(studio);
     }
 
     fn close(&mut self, id: &str) {
@@ -381,12 +460,13 @@ impl BatchPane {
         }
         self.sources.remove(id);
         if self.selected.as_deref() == Some(id) {
-            self.selected = None;
+            self.unselect();
         }
     }
 
     /// Puts the tabs, the dialog and the panel on the window.
-    pub fn publish(&self, app: &App, models: &Models) {
+    /// `open` is the folder of the project open in the editor, if any.
+    pub fn publish(&self, open: Option<&str>, app: &App, models: &Models) {
         sync(
             &models.batch_languages,
             self.languages
@@ -409,6 +489,24 @@ impl BatchPane {
                 .collect(),
         );
         sync(
+            &models.batch_closed,
+            self.supervisor
+                .as_ref()
+                .map(|s| s.closed_tabs())
+                .unwrap_or_default()
+                .iter()
+                .rev()
+                .map(|tab| BatchTabData {
+                    id: tab.id.as_str().into(),
+                    title: tab.title.as_str().into(),
+                    state: shown(tab) as i32,
+                    step: step_of(&tab.state),
+                    fraction: tab.step_fraction,
+                    selected: false,
+                })
+                .collect(),
+        );
+        sync(
             &models.batch_files,
             self.dialog
                 .files
@@ -421,10 +519,10 @@ impl BatchPane {
                 })
                 .collect(),
         );
-        let note = if self.elsewhere {
-            t("batch.heldElsewhere")
-        } else {
+        let note = if self.lock_note.is_empty() {
             self.languages_error.clone()
+        } else {
+            self.lock_note.clone()
         };
         let dialog = BatchDialogData {
             open: self.dialog.open,
@@ -447,15 +545,21 @@ impl BatchPane {
             _ => Vec::new(),
         };
         sync(&models.batch_review, review);
-        let panel = tab.map(|tab| self.panel(tab)).unwrap_or_default();
+        let panel = tab.map(|tab| self.panel(tab, open)).unwrap_or_default();
         if app.get_batch_panel() != panel {
             app.set_batch_panel(panel);
         }
     }
 
-    fn panel(&self, tab: &Tab) -> BatchPanelData {
+    fn panel(&self, tab: &Tab, open: Option<&str>) -> BatchPanelData {
         let state = shown(tab);
         let done = matches!(state, Shown::Done | Shown::NeedsReview);
+        // The strip speaks of the project in the editor: only when that is
+        // this tab's.
+        let here = open.is_some_and(|open| {
+            crate::studio::same_folder(open, &tab.project_dir.to_string_lossy())
+        });
+        let info = self.info.as_ref().filter(|info| info.id == tab.id);
         let (source, view) = match &tab.source {
             Source::Url(url) => (url.clone(), view_source(url)),
             Source::File(path) => (path.to_string_lossy().into_owned(), String::new()),
@@ -463,7 +567,7 @@ impl BatchPane {
         let pasted = self.sources.get(&tab.id).map_or(0, String::len);
         BatchPanelData {
             shown: !done,
-            strip: done,
+            strip: done && here,
             id: tab.id.as_str().into(),
             title: tab.title.as_str().into(),
             source: source.into(),
@@ -475,7 +579,7 @@ impl BatchPane {
                 }
                 // Where a stopped job got to: the first step whose file is
                 // not there yet.
-                _ => steps_done(&tab.project_dir),
+                _ => info.map_or(-1, |info| info.steps),
             },
             fraction: tab.step_fraction,
             message: match &tab.state {
@@ -494,7 +598,10 @@ impl BatchPane {
             } else {
                 tf("batch.sourcePasted", &[&format_size(pasted)]).into()
             },
-            export_path: export_path(&tab.project_dir).unwrap_or_default().into(),
+            export_path: info
+                .and_then(|info| info.export.clone())
+                .unwrap_or_default()
+                .into(),
             caption: tab.caption.clone().unwrap_or_default().into(),
         }
     }

@@ -131,6 +131,8 @@ export component BatchTabPanel inherits Rectangle {
     callback gender-changed(id: string, index: int);
     callback source-pasted(id: string, text: string);
     callback use-source(id: string);
+    /// Back to the editor, no tab chosen.
+    callback back();
 
     property <[string]> steps: [
         I18n.t("batch.stepDownload"),
@@ -163,6 +165,17 @@ export component BatchTabPanel inherits Rectangle {
             body := VerticalLayout {
                 padding: 20px;
                 spacing: 14px;
+
+                HorizontalLayout {
+                    alignment: LayoutAlignment.start;
+
+                    Button {
+                        label: I18n.t("batch.backToEditor");
+                        glyph: Glyph.chevron-left;
+                        ghost: true;
+                        clicked => { root.back(); }
+                    }
+                }
 
                 // The title, its state and where it comes from.
                 HorizontalLayout {
@@ -276,6 +289,10 @@ export component BatchTabPanel inherits Rectangle {
                     // the window: megabytes of a page drawn as text would
                     // stall it, so the box only says how much it holds.
                     paste-box := Rectangle {
+                        // Another tab chosen: its own source, not this one's.
+                        property <string> owner: root.data.id;
+                        changed owner => { hidden.text = ""; }
+
                         height: 84px;
                         border-radius: Theme.r;
                         background: hidden.has-focus ? Theme.field-active : Theme.field;
@@ -294,12 +311,9 @@ export component BatchTabPanel inherits Rectangle {
                             height: 1px;
                             opacity: 0;
                             single-line: false;
-                            edited => {
-                                if (self.text != "") {
-                                    root.source-pasted(root.data.id, self.text);
-                                    self.text = "";
-                                }
-                            }
+                            // The whole text each time, so what the window
+                            // holds is what the box holds; Clear empties both.
+                            edited => { root.source-pasted(root.data.id, self.text); }
                         }
 
                         VerticalLayout {
@@ -326,6 +340,16 @@ export component BatchTabPanel inherits Rectangle {
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: end;
+
+                        Button {
+                            label: I18n.t("batch.clearSource");
+                            ghost: true;
+                            enabled: root.data.pasted != "";
+                            clicked => {
+                                hidden.text = "";
+                                root.source-pasted(root.data.id, "");
+                            }
+                        }
 
                         Button {
                             label: I18n.t("batch.paste");
