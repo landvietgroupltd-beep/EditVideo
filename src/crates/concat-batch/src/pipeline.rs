@@ -566,12 +566,17 @@ impl Job<'_> {
     }
 
     fn write_script(&mut self) -> Done {
-        let analysis = self.analysis()?;
+        let mut analysis = self.analysis()?;
         let shown = serde_json::to_string_pretty(&analysis).map_err(|e| e.to_string())?;
         let seconds = script::segment_seconds(&analysis);
         let profile = &self.env.profile;
+        let prompt_name = if self.spec.ad_safe {
+            "script-adsafe"
+        } else {
+            "script"
+        };
         let prompt = self.prompt(
-            "script",
+            prompt_name,
             &[
                 ("voice_language", &profile.gemini_voice_language),
                 ("text_language", &profile.gemini_text_language),
@@ -581,7 +586,15 @@ impl Job<'_> {
         );
         let schema = script::schema();
         let reply = self.ask_json_fast(&prompt, &schema)?;
-        let script = script::parse(reply, &analysis)?;
+        let before_keeps: Vec<bool> = analysis.texts.iter().map(|t| t.keep).collect();
+        let script = if self.spec.ad_safe {
+            script::parse_ad_safe(reply, &mut analysis)?
+        } else {
+            script::parse(reply, &analysis)?
+        };
+        if self.spec.ad_safe && analysis.texts.iter().map(|t| t.keep).ne(before_keeps) {
+            write_json(&self.file(Step::Analyze.file()), &analysis)?;
+        }
         write_json(&self.file(Step::Script.file()), &script)
     }
 
@@ -857,8 +870,13 @@ impl Job<'_> {
             .collect::<Vec<_>>()
             .join("\n");
         let profile = &self.env.profile;
+        let prompt_name = if self.spec.ad_safe {
+            "script-adsafe"
+        } else {
+            "script"
+        };
         let prompt = self.prompt(
-            "script",
+            prompt_name,
             &[
                 ("voice_language", &profile.gemini_voice_language),
                 ("text_language", &profile.gemini_text_language),
@@ -1282,8 +1300,13 @@ impl Job<'_> {
         let mut said: Vec<String> = script.voice.iter().map(|l| l.text.clone()).collect();
         said.extend(script.texts.iter().map(|l| l.text.clone()));
         let said = said.join("\n");
+        let prompt_name = if self.spec.ad_safe {
+            "caption-adsafe"
+        } else {
+            "caption"
+        };
         let prompt = self.prompt(
-            "caption",
+            prompt_name,
             &[
                 ("text_language", &self.env.profile.gemini_text_language),
                 ("product", &analysis.product),

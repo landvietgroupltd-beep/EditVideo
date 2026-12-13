@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::analysis::Analysis;
+use crate::analysis::{Analysis, TextKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// The new words for one video.
@@ -91,6 +91,18 @@ pub fn segment_seconds(analysis: &Analysis) -> String {
 /// text that is answered anyway is ignored. Lines come back in segment
 /// order and texts in analysis order.
 pub fn parse(v: Value, analysis: &Analysis) -> Result<Script, String> {
+    let mut unused = analysis.clone();
+    parse_with(v, &mut unused, false)
+}
+
+/// Like [`parse`], for ad-safe mode: an answer for a `keep: true` text
+/// whose kind is not [`TextKind::Packaging`] is accepted and flips that
+/// text's `keep` to `false` in `analysis`, so Build covers it too.
+pub fn parse_ad_safe(v: Value, analysis: &mut Analysis) -> Result<Script, String> {
+    parse_with(v, analysis, true)
+}
+
+fn parse_with(v: Value, analysis: &mut Analysis, ad_safe: bool) -> Result<Script, String> {
     let raw: Script = serde_json::from_value(v).map_err(|e| format!("script reply: {e}"))?;
 
     let mut seen = HashSet::new();
@@ -114,13 +126,18 @@ pub fn parse(v: Value, analysis: &Analysis) -> Result<Script, String> {
 
     let mut answered = HashSet::new();
     let mut texts = Vec::with_capacity(raw.texts.len());
+    let mut flipped = Vec::new();
     for line in raw.texts {
-        let Some(t) = analysis.texts.iter().find(|t| t.id == line.id) else {
+        let Some(pos) = analysis.texts.iter().position(|t| t.id == line.id) else {
             return Err(format!("script reply: no text {}", line.id));
         };
+        let t = &analysis.texts[pos];
         if t.keep {
-            log::info!("script reply translates kept text {}; ignoring it", line.id);
-            continue;
+            if !ad_safe || t.kind == TextKind::Packaging {
+                log::info!("script reply translates kept text {}; ignoring it", line.id);
+                continue;
+            }
+            flipped.push(pos);
         }
         if !answered.insert(line.id.clone()) {
             return Err(format!("script reply: text {} twice", line.id));
@@ -129,6 +146,9 @@ pub fn parse(v: Value, analysis: &Analysis) -> Result<Script, String> {
             return Err(format!("script reply: text {} is empty", line.id));
         }
         texts.push(line);
+    }
+    for pos in flipped {
+        analysis.texts[pos].keep = false;
     }
     if let Some(t) = analysis
         .texts
@@ -199,5 +219,33 @@ mod tests {
     #[test]
     fn seconds_are_listed_per_segment() {
         assert_eq!(segment_seconds(&analysis()), "seg 0: 2.0 s\nseg 1: 3.5 s");
+    }
+
+    #[test]
+    fn ad_safe_parse_flips_kept_captions_and_ignores_packaging() {
+        let mut a = analysis();
+        // Add a kept packaging text (t4); t3 is a kept caption.
+        let mut pkg = a.texts[2].clone();
+        pkg.id = "t4".into();
+        pkg.kind = TextKind::Packaging;
+        pkg.keep = true;
+        a.texts.push(pkg);
+
+        let v = json!({
+            "voice": [{"seg": 0, "text": "Hello po"}, {"seg": 1, "text": "Order na"}],
+            "texts": [
+                {"id": "t1", "text": "Hi"},
+                {"id": "t2", "text": "Hey"},
+                {"id": "t3", "text": "Safe line"},
+                {"id": "t4", "text": "Should be ignored"}
+            ]
+        });
+        let s = parse_ad_safe(v, &mut a).unwrap();
+        assert_eq!(
+            s.texts.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            ["t1", "t2", "t3"]
+        );
+        assert!(!a.texts[2].keep, "t3 caption flipped to keep=false");
+        assert!(a.texts[3].keep, "t4 packaging remains keep=true");
     }
 }

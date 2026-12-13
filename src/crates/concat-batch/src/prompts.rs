@@ -19,8 +19,10 @@ fn bundled(name: &str) -> Option<&'static str> {
     Some(match name {
         "analyze" => include_str!("../assets/prompts/analyze.md"),
         "script" => include_str!("../assets/prompts/script.md"),
+        "script-adsafe" => include_str!("../assets/prompts/script-adsafe.md"),
         "verify" => include_str!("../assets/prompts/verify.md"),
         "caption" => include_str!("../assets/prompts/caption.md"),
+        "caption-adsafe" => include_str!("../assets/prompts/caption-adsafe.md"),
         _ => return None,
     })
 }
@@ -167,8 +169,16 @@ mod tests {
                 "script",
                 &["voice_language", "text_language", "seconds", "analysis"],
             ),
+            (
+                "script-adsafe",
+                &["voice_language", "text_language", "seconds", "analysis"],
+            ),
             ("verify", &["text_language"]),
             ("caption", &["text_language", "product", "offers", "script"]),
+            (
+                "caption-adsafe",
+                &["text_language", "product", "offers", "script"],
+            ),
         ];
         for (name, vars) in documented {
             let text = bundled(name).unwrap();
