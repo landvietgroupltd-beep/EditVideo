@@ -300,36 +300,42 @@ fn cleanup(part: &Path) {
     }
 }
 
+/// The longest `yt-dlp -U` may take.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Runs `yt-dlp -U`, which replaces the program with its newest release,
 /// and returns the last line it said: on success what it now is, on a
-/// failure why.
+/// failure why. Given up, and killed, after two minutes.
 pub fn ytdlp_update(program: &Path) -> Result<String, String> {
+    update_within(program, UPDATE_TIMEOUT)
+}
+
+fn update_within(program: &Path, timeout: Duration) -> Result<String, String> {
+    use crate::ai::{RunError, run_captured};
     let mut command = Command::new(program);
-    command.arg("-U").stdin(Stdio::null());
-    no_window(&mut command);
-    let out = command
-        .output()
-        .map_err(|e| format!("could not start yt-dlp: {e}"))?;
-    let last = |bytes: &[u8]| {
-        String::from_utf8_lossy(bytes)
-            .lines()
+    command.arg("-U");
+    let never = AtomicBool::new(false);
+    let (ok, stdout, stderr) =
+        run_captured(&mut command, &never, timeout).map_err(|e| match e {
+            RunError::TimedOut => format!("yt-dlp did not finish in {} s", timeout.as_secs()),
+            RunError::Cancelled => "cancelled".to_owned(),
+            RunError::Start(e) => format!("could not start yt-dlp: {e}"),
+        })?;
+    let last = |text: &str| {
+        text.lines()
             .map(str::trim)
             .rfind(|l| !l.is_empty())
             .map(str::to_owned)
     };
-    let (first, second) = if out.status.success() {
-        (&out.stdout, &out.stderr)
+    let (first, second) = if ok {
+        (&stdout, &stderr)
     } else {
-        (&out.stderr, &out.stdout)
+        (&stderr, &stdout)
     };
     let line = last(first)
         .or_else(|| last(second))
-        .unwrap_or_else(|| out.status.to_string());
-    if out.status.success() {
-        Ok(line)
-    } else {
-        Err(line)
-    }
+        .unwrap_or_else(|| "yt-dlp said nothing".to_owned());
+    if ok { Ok(line) } else { Err(line) }
 }
 
 /// Where yt-dlp is: `CONCAT_YTDLP`, then `yt-dlp.exe` (or `yt-dlp`) beside
@@ -584,5 +590,23 @@ mod tests {
         );
         let why = ytdlp_update(&prog).unwrap_err();
         assert!(why.starts_with("ERROR: Unable to write"), "{why}");
+    }
+
+    #[test]
+    fn an_update_that_hangs_is_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let prog = fake(
+            dir.path(),
+            "@echo off\r\n\"%SystemRoot%\\System32\\PING.EXE\" -n 30 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\nsleep 30\n",
+        );
+        let began = std::time::Instant::now();
+        let why = update_within(&prog, Duration::from_secs(1)).unwrap_err();
+        assert!(why.contains("did not finish"), "{why}");
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            began.elapsed()
+        );
     }
 }

@@ -209,6 +209,12 @@ impl AgyAi {
             if self.workspace.exists() {
                 log::info!("clearing the Antigravity workspace an earlier run left");
                 remove_all(&self.workspace);
+                if self.workspace.exists() {
+                    log::warn!(
+                        "the Antigravity workspace {} is still there after clearing it",
+                        self.workspace.display()
+                    );
+                }
             }
         }
         std::fs::create_dir_all(&self.workspace)
@@ -668,19 +674,54 @@ pub struct AgyQuota {
     pub resets: Option<String>,
 }
 
-/// Runs `agy usage` and reads it; `None` when there is no agy or it says
-/// nothing readable.
-pub fn agy_quota() -> Option<AgyQuota> {
-    quota_of(&agy_program()?)
+/// What `agy usage` says.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgyUsage {
+    /// The quota left.
+    Quota(AgyQuota),
+    /// Antigravity is installed but not signed in.
+    SignedOut,
+    /// Nothing readable, or it did not answer.
+    Unknown,
 }
 
-fn quota_of(program: &Path) -> Option<AgyQuota> {
+/// Runs `agy usage` and reads it; [`AgyUsage::Unknown`] when there is no
+/// agy.
+pub fn agy_usage() -> AgyUsage {
+    agy_program().map_or(AgyUsage::Unknown, |program| usage_of(&program))
+}
+
+fn usage_of(program: &Path) -> AgyUsage {
     let mut command = Command::new(program);
     command.arg("usage");
     let never = AtomicBool::new(false);
-    // Only asked for the last message of a job; never held up long.
-    let (_, stdout, _) = run_captured(&mut command, &never, USAGE_TIMEOUT).ok()?;
-    parse_usage(&stdout)
+    // Never held up long: a job's last message, or the settings page.
+    match run_captured(&mut command, &never, USAGE_TIMEOUT) {
+        Ok((_, stdout, stderr)) => read_usage(&stdout, &stderr),
+        Err(_) => AgyUsage::Unknown,
+    }
+}
+
+/// `agy usage`'s output read: its quota lines, else whether its words say
+/// it is not signed in.
+pub fn read_usage(stdout: &str, stderr: &str) -> AgyUsage {
+    if let Some(quota) = parse_usage(stdout) {
+        AgyUsage::Quota(quota)
+    } else if matches!(
+        classify(&format!("{stdout}\n{stderr}")),
+        GeminiError::Key(_)
+    ) {
+        AgyUsage::SignedOut
+    } else {
+        AgyUsage::Unknown
+    }
+}
+
+fn quota_of(program: &Path) -> Option<AgyQuota> {
+    match usage_of(program) {
+        AgyUsage::Quota(quota) => Some(quota),
+        AgyUsage::SignedOut | AgyUsage::Unknown => None,
+    }
 }
 
 /// Reads `agy usage` lines like
@@ -766,7 +807,7 @@ fn is_batch(program: &Path) -> bool {
 
 /// Why [`run_captured`] gave up.
 #[derive(Debug)]
-enum RunError {
+pub(crate) enum RunError {
     Cancelled,
     TimedOut,
     Start(std::io::Error),
@@ -775,7 +816,7 @@ enum RunError {
 /// Runs `command` with no window and its output captured, killing it on a
 /// cancel or after `timeout`. Returns whether it succeeded, its standard
 /// output and its standard error.
-fn run_captured(
+pub(crate) fn run_captured(
     command: &mut Command,
     cancel: &AtomicBool,
     timeout: Duration,
@@ -1728,5 +1769,21 @@ mod tests {
             ["gemini-4-neon-high", "gemini-4-carbon-medium"]
         );
         assert!(parse_models("Fetching available models...\n").is_empty());
+    }
+
+    #[test]
+    fn a_signed_out_agy_usage_says_so() {
+        assert_eq!(
+            read_usage("", "error: not signed in. Run agy login\n"),
+            AgyUsage::SignedOut
+        );
+        assert_eq!(read_usage("something else", ""), AgyUsage::Unknown);
+        match read_usage(
+            "Gemini Models\tWeekly Limit Remaining\t37%\t2026-12-15T00:00:00Z\n",
+            "",
+        ) {
+            AgyUsage::Quota(q) => assert_eq!(q.weekly_pct, Some(37.0)),
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use concat_batch::ai::{self, AgyQuota};
+use concat_batch::ai::{self, AgyQuota, AgyUsage};
 use concat_batch::gemini::{Client, DEFAULT_ENDPOINT, GeminiError};
 use concat_batch::job::AiBackend;
 use slint::{ModelRc, SharedString, VecModel};
@@ -38,6 +38,10 @@ const BACKENDS: [AiBackend; 3] = [AiBackend::Auto, AiBackend::Antigravity, AiBac
 /// asked for. Gemini keys are 39 characters or more.
 const SHORTEST_KEY: usize = 30;
 
+/// How long the key field waits after the last keystroke before the key
+/// is sealed, saved and asked with.
+const KEY_SETTLES: std::time::Duration = std::time::Duration::from_millis(600);
+
 /// What happens on the page.
 #[derive(Clone, Debug)]
 pub enum BatchSettingsMsg {
@@ -50,6 +54,9 @@ pub enum BatchSettingsMsg {
     AgyModelChanged(i32),
     /// The Gemini API key, typed. Never logged.
     KeyEdited(String),
+    /// The key field went quiet after the edit numbered so: the key is
+    /// saved and its models asked for.
+    KeySettled(u64),
     /// The key's models, for the ask numbered `asked`.
     GeminiModelsListed {
         asked: u64,
@@ -69,10 +76,11 @@ pub enum BatchSettingsMsg {
 }
 
 /// What a look for Antigravity found.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct AgyCheck {
     pub found: bool,
-    pub quota: Option<AgyQuota>,
+    /// What `agy usage` said: the quota left, or that it is signed out.
+    pub usage: AgyUsage,
     pub models: Vec<String>,
 }
 
@@ -86,6 +94,8 @@ pub struct BatchSettings {
     checking: bool,
     /// The key as typed, unsealed.
     key: String,
+    /// Edits of the key so far; a settle for an older one is dropped.
+    key_edits: u64,
     /// GEMINI_API_KEY is set (its value is never read here).
     env_key: bool,
     gemini_models: Vec<String>,
@@ -157,12 +167,36 @@ impl BatchSettings {
                 if key == self.key {
                     return;
                 }
-                // A key is a secret: what it is is nobody's story.
-                log::debug!("settings: Gemini key edited");
+                // Held until typing stops: sealing, saving and asking
+                // Google once per keystroke is work for nothing.
                 self.key = key;
-                studio.prefs.gemini_key =
-                    (!self.key.is_empty()).then(|| concat_host::secrets::protect(&self.key));
-                Self::save(studio);
+                self.key_edits += 1;
+                let edit = self.key_edits;
+                slint::Timer::single_shot(KEY_SETTLES, move || {
+                    crate::host::on_ui(move |studio, _, _| {
+                        studio.handle(Msg::Settings(SettingsMsg::Batch(
+                            BatchSettingsMsg::KeySettled(edit),
+                        )));
+                    });
+                });
+            }
+            BatchSettingsMsg::KeySettled(edit) => {
+                if edit != self.key_edits {
+                    return;
+                }
+                let saved = studio
+                    .prefs
+                    .gemini_key
+                    .as_deref()
+                    .and_then(concat_host::secrets::unprotect)
+                    .unwrap_or_default();
+                if saved != self.key {
+                    // A key is a secret: what it is is nobody's story.
+                    log::debug!("settings: Gemini key edited");
+                    studio.prefs.gemini_key =
+                        (!self.key.is_empty()).then(|| concat_host::secrets::protect(&self.key));
+                    Self::save(studio);
+                }
                 self.list_models();
             }
             BatchSettingsMsg::GeminiModelsListed { asked, result } => {
@@ -275,7 +309,7 @@ impl BatchSettings {
                     }
                     Err(why) => {
                         log::warn!("settings: yt-dlp update failed: {why}");
-                        why
+                        tf("batch.settings.updateFailed", &[&why])
                     }
                 };
             }
@@ -300,7 +334,11 @@ impl BatchSettings {
                 let found = ai::agy_program().is_some();
                 AgyCheck {
                     found,
-                    quota: found.then(ai::agy_quota).flatten(),
+                    usage: if found {
+                        ai::agy_usage()
+                    } else {
+                        AgyUsage::Unknown
+                    },
                     models: if found { ai::agy_models() } else { Vec::new() },
                 }
             },
@@ -319,7 +357,10 @@ impl BatchSettings {
         self.models_asked += 1;
         let asked = self.models_asked;
         let typed = self.key.clone();
+        // A shortened or cleared key's list is not this key's: only the
+        // saved model stays to choose.
         if !typed.is_empty() && typed.len() < SHORTEST_KEY {
+            self.gemini_models.clear();
             self.models_note.clear();
             return;
         }
@@ -377,13 +418,11 @@ impl BatchSettings {
             _ if self.checking => (0, t("batch.settings.agyChecking")),
             None => (0, String::new()),
             Some(check) if !check.found => (2, t("batch.settings.agyMissing")),
-            Some(check) => (
-                1,
-                match &check.quota {
-                    Some(quota) => quota_line(quota),
-                    None => t("batch.settings.agyFound"),
-                },
-            ),
+            Some(check) => match &check.usage {
+                AgyUsage::Quota(quota) => (1, quota_line(quota)),
+                AgyUsage::SignedOut => (3, t("batch.settings.agySignedOut")),
+                AgyUsage::Unknown => (1, t("batch.settings.agyFound")),
+            },
         };
         let strings = |list: Vec<String>| {
             ModelRc::from(std::rc::Rc::new(VecModel::from(
@@ -433,12 +472,14 @@ fn choices(mut listed: Vec<String>, chosen: &str) -> (Vec<String>, usize) {
     }
 }
 
-/// The Gemini models of a key's list: not the embedding, image or
-/// open-weights ones a person would not pick to read a video.
+/// The Gemini models of a key's list that read a video and answer in
+/// text: not the open-weights ones, nor the speech, image, live, audio,
+/// embedding or attributed-answer variants.
 fn gemini_only(models: &[String]) -> Vec<String> {
+    const NOT: [&str; 6] = ["tts", "image", "live", "embedding", "aqa", "native-audio"];
     models
         .iter()
-        .filter(|m| m.starts_with("gemini-") && !m.contains("embedding"))
+        .filter(|m| m.starts_with("gemini-") && !NOT.iter().any(|n| m.contains(n)))
         .cloned()
         .collect()
 }
@@ -510,6 +551,11 @@ mod tests {
             "gemini-embedding-001",
             "gemma-4-27b-it",
             "imagen-4.0-generate",
+            "gemini-3.5-flash-preview-tts",
+            "gemini-3.5-flash-image",
+            "gemini-live-3.5-flash",
+            "gemini-3.5-flash-native-audio-dialog",
+            "gemini-aqa",
             "gemini-3.5-pro",
         ]
         .map(String::from)

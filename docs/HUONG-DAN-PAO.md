@@ -88,7 +88,7 @@ Trong phần Thuộc tính của clip, mục **Hoạt ảnh** có ba trang: Vào
 
 ## Dựng hàng loạt
 
-Dùng khi anh có nhiều video Facebook (reel, video công khai, hoặc video riêng tư mà tài khoản của anh xem được) cần đổi sang bản Philippines: chữ trên hình thành tiếng Anh, giọng đọc thành Taglish (tiếng Tagalog trộn tiếng Anh như người bán hàng online ở Philippines). Mỗi video là một tab, PAO làm ngầm từ đầu đến cuối. Không bước nào cần trả tiền hay gắn thẻ thanh toán.
+Dùng khi anh có nhiều video Facebook (reel, video công khai, hoặc video riêng tư mà tài khoản của anh xem được) cần đổi sang bản Philippines: chữ trên hình thành tiếng Anh, giọng đọc thành Taglish (tiếng Tagalog trộn tiếng Anh như người bán hàng online ở Philippines). Mỗi video là một tab, PAO làm ngầm từ đầu đến cuối.
 
 ### Cài đặt một lần
 
@@ -130,7 +130,7 @@ Các tab chạy ngầm cùng lúc, tối đa bằng số anh đặt trong Cài �
 
 ### Hạn mức
 
-Không có khoản nào phải trả: Antigravity dùng hạn mức của tài khoản Ultra (xem số còn lại ở Cài đặt › Dựng hàng loạt), API key dùng gói miễn phí, ElevenLabs dùng số ký tự sẵn có trong tài khoản. Khi Antigravity hết hạn mức, chế độ Tự động chuyển sang API key; khi cả hai cùng hết, tab báo "Hết hạn mức Gemini" kèm giờ có lại, anh chờ rồi bấm **Chạy lại**. Chạy nhiều video cùng lúc làm hạn mức hết nhanh hơn; khi chỉ dùng API key nên để **Số video chạy cùng lúc** là 1. Hiện chỉ hỗ trợ Facebook và ngôn ngữ Philippines.
+Antigravity dùng hạn mức của tài khoản Ultra (xem số còn lại ở Cài đặt › Dựng hàng loạt), API key dùng gói miễn phí, ElevenLabs dùng số ký tự sẵn có trong tài khoản. Khi Antigravity hết hạn mức, chế độ Tự động chuyển sang API key; khi cả hai cùng hết, tab báo "Hết hạn mức Gemini" kèm giờ có lại, anh chờ rồi bấm **Chạy lại**. Chạy nhiều video cùng lúc làm hạn mức hết nhanh hơn; khi chỉ dùng API key nên để **Số video chạy cùng lúc** là 1. Hiện chỉ hỗ trợ Facebook và ngôn ngữ Philippines.
 
 ### Riêng tư
 

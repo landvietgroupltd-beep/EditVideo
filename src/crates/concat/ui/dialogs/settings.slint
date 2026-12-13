@@ -71,7 +71,8 @@ export struct BatchSettingsData {
     /// 0 automatic (Antigravity, then the API key), 1 Antigravity only,
     /// 2 API key only
     backend: int,
-    /// 0 not looked yet or looking, 1 found, 2 not found
+    /// 0 not looked yet or looking, 1 found, 2 not found, 3 found but
+    /// not signed in
     agy-state: int,
     /// "Còn 37% hạn mức tuần · 80% hạn mức 5 giờ", or looking
     agy-status: string,
@@ -1491,7 +1492,7 @@ export component SettingsDialog inherits Sheet {
                                 height: 8px;
                                 border-radius: self.width / 2;
                                 background: root.data.batch.agy-state == 1 ? Theme.green
-                                    : root.data.batch.agy-state == 2 ? Theme.danger
+                                    : root.data.batch.agy-state >= 2 ? Theme.danger
                                     : Theme.fg-dim;
                             }
                         }
@@ -1499,7 +1500,7 @@ export component SettingsDialog inherits Sheet {
                         Text {
                             horizontal-stretch: 1;
                             text: root.data.batch.agy-status;
-                            color: root.data.batch.agy-state == 2 ? Theme.danger : Theme.fg-muted;
+                            color: root.data.batch.agy-state >= 2 ? Theme.danger : Theme.fg-muted;
                             font-size: Theme.fs-prose;
                             vertical-alignment: center;
                             wrap: word-wrap;
