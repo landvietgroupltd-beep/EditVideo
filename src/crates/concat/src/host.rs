@@ -110,6 +110,19 @@ impl Host {
     /// draws.
     pub fn start(gpu: Option<Gpu>, warm_shaders: bool) -> Result<Host, String> {
         let dirs = AppDirs::locate()?;
+        Self::start_with_dirs(dirs, gpu, warm_shaders)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_in(dirs: AppDirs) -> Result<Host, String> {
+        Self::start_with_dirs(dirs, None, false)
+    }
+
+    fn start_with_dirs(
+        dirs: AppDirs,
+        gpu: Option<Gpu>,
+        warm_shaders: bool,
+    ) -> Result<Host, String> {
         let _ = std::fs::create_dir_all(&dirs.config);
         let host = Host {
             titles: Arc::new(concat_host::Titles::new(&dirs)),
@@ -402,7 +415,7 @@ pub fn spawn<T: Send + 'static>(
 ) {
     let what = std::any::type_name_of_val(&work);
     submit(sched::Lane::Io, what, None, move || {
-        deliver(None, work(), then)
+        deliver(None, None, work(), then)
     });
 }
 
@@ -415,7 +428,7 @@ pub fn spawn_long<T: Send + 'static>(
 ) {
     let what = std::any::type_name_of_val(&work);
     submit(sched::Lane::Background, what, None, move || {
-        deliver(None, work(), then)
+        deliver(None, None, work(), then)
     });
 }
 
@@ -431,7 +444,7 @@ pub fn spawn_export<T: Send + 'static>(
 ) {
     let what = std::any::type_name_of_val(&work);
     submit(sched::Lane::Foreground, what, None, move || {
-        deliver(None, work(), then)
+        deliver(None, None, work(), then)
     });
 }
 
@@ -444,14 +457,14 @@ pub fn spawn_long_in_project<T: Send + 'static>(
     let epoch = project_epoch();
     let what = std::any::type_name_of_val(&work);
     submit(sched::Lane::Background, what, Some(epoch), move || {
-        deliver(Some(epoch), work(), then)
+        deliver(Some(epoch), None, work(), then)
     });
 }
 
 /// Runs a save of the project at `key` on the save lane, then `then` with
 /// its result and whether it is to be said, and `publish` after - both
 /// only while that project is still the open one, like
-/// [`spawn_in_project_publishing`].
+/// [`spawn_in_project`].
 ///
 /// A save still waiting when a newer one of the same project comes is
 /// replaced by it: its `work` and its `then` are dropped, and the newer
@@ -472,6 +485,7 @@ pub fn spawn_save<T: Send + 'static>(
         Box::new(move |announce| {
             deliver_then(
                 Some(epoch),
+                None,
                 work(),
                 move |studio, app, models, result| then(studio, app, models, result, announce),
                 publish,
@@ -487,9 +501,50 @@ pub fn spawn_save<T: Send + 'static>(
 /// project must not land in the next (audit 2026-09-23, #3).
 static PROJECT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The active manual-editor runtime on the open project, counted up when the
+/// editor tears down back to chat mode. Only preview frames, title paintings,
+/// bin art, waveforms, filmstrips and proxies belong to this epoch; project
+/// jobs (merge, captions, TTS, reframe, save) belong to [`PROJECT_EPOCH`] and
+/// stay alive across mode switches.
+static EDITOR_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// High-bit owner tag in `concat_sched` keeping editor-only jobs apart from
+/// project-scoped owners so cancelling editor work never cancels project jobs.
+const EDITOR_OWNER_BIT: u64 = 1 << 63;
+
+fn editor_owner_id(epoch: u64) -> u64 {
+    EDITOR_OWNER_BIT | epoch
+}
+
 /// The project epoch now; see [`spawn_in_project`].
 pub fn project_epoch() -> u64 {
     PROJECT_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The editor epoch now; see [`next_editor_epoch`].
+pub fn editor_epoch() -> u64 {
+    EDITOR_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Ends the active editor epoch: cancels queued preview/title/art/proxy/
+/// filmstrip/waveform jobs and stales any in-flight editor results while
+/// leaving every project-scoped job running.
+pub fn next_editor_epoch() {
+    let ended = EDITOR_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    concat_host::proxy::cancel_all();
+    concat_host::scheduler().clear_pending();
+    let told = concat_host::jobs::scheduler().cancel_owner(sched::Owner(editor_owner_id(ended)));
+    if !told.is_empty() {
+        log::info!("host: {} editor job(s) were told to stop", told.len());
+    }
+}
+
+/// Serializes tests that assert on the process-wide `PROJECT_EPOCH` /
+/// `EDITOR_EPOCH` counters or hold scheduler lanes while bumping epochs.
+#[cfg(test)]
+pub(crate) fn epoch_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|held| held.into_inner())
 }
 
 /// Starts the next project epoch: a project opened or closed. The jobs
@@ -500,6 +555,7 @@ pub fn project_epoch() -> u64 {
 /// as before.
 pub fn next_project_epoch() {
     let ended = PROJECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    next_editor_epoch();
     let told = concat_host::jobs::scheduler().cancel_owner(sched::Owner(ended));
     if !told.is_empty() {
         log::info!(
@@ -509,9 +565,10 @@ pub fn next_project_epoch() {
     }
 }
 
-/// Whether a result made in `epoch` concerns a project no longer open.
-fn stale(epoch: Option<u64>) -> bool {
-    epoch.is_some_and(|epoch| epoch != project_epoch())
+/// Whether a result made in `project` / `editor` epochs is stale.
+fn stale(project: Option<u64>, editor: Option<u64>) -> bool {
+    project.is_some_and(|epoch| epoch != project_epoch())
+        || editor.is_some_and(|epoch| epoch != editor_epoch())
 }
 
 /// [`spawn`] for work that belongs to the open project: `then` runs only
@@ -527,23 +584,27 @@ pub fn spawn_in_project<T: Send + 'static>(
     let epoch = project_epoch();
     let what = std::any::type_name_of_val(&work);
     submit(sched::Lane::Io, what, Some(epoch), move || {
-        deliver(Some(epoch), work(), then)
+        deliver(Some(epoch), None, work(), then)
     });
 }
 
-/// [`spawn_in_project`] with the publish after `then` chosen by the caller:
-/// for work whose result touches one corner of the window, where a whole
-/// publish would be all cost.
-pub fn spawn_in_project_publishing<T: Send + 'static>(
+/// [`spawn_in_project`] scoped to the active editor runtime with the publish
+/// after `then` chosen by the caller (e.g. painting preview titles):
+/// cancelled and staled on [`next_editor_epoch`].
+pub fn spawn_editor_publishing<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     then: impl FnOnce(&mut Studio, &App, &Models, T) + Send + 'static,
     publish: impl FnOnce(&Studio, &App, &Models) + Send + 'static,
 ) {
-    let epoch = project_epoch();
+    let project = project_epoch();
+    let editor = editor_epoch();
     let what = std::any::type_name_of_val(&work);
-    submit(sched::Lane::Io, what, Some(epoch), move || {
-        deliver_then(Some(epoch), work(), then, publish)
-    });
+    submit(
+        sched::Lane::Io,
+        what,
+        Some(editor_owner_id(editor)),
+        move || deliver_then(Some(project), Some(editor), work(), then, publish),
+    );
 }
 
 /// [`spawn_in_project`] for the monitor's frames. While playback runs a
@@ -557,13 +618,15 @@ pub fn spawn_frame<T: Send + 'static>(
     then: impl FnOnce(&mut Studio, &App, &Models, T) + Send + 'static,
 ) {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let epoch = project_epoch();
+    let project = project_epoch();
+    let editor = editor_epoch();
     let what = std::any::type_name_of_val(&work);
     let run = move || {
         let toasted = Arc::new(AtomicBool::new(false));
         let noted = Arc::clone(&toasted);
         deliver_then(
-            Some(epoch),
+            Some(project),
+            Some(editor),
             work(),
             move |studio, app, models, result| {
                 let toast = studio.toast.token;
@@ -579,30 +642,32 @@ pub fn spawn_frame<T: Send + 'static>(
             },
         );
     };
-    submit(sched::Lane::Frame, what, Some(epoch), run);
+    submit(sched::Lane::Frame, what, Some(editor_owner_id(editor)), run);
 }
 
 /// Hands a worker's result to the event-loop thread: `then` with the state
 /// and the window, and a full publish after it. A result made in a project
-/// epoch that has passed is dropped here.
+/// or editor epoch that has passed is dropped here.
 fn deliver<T: Send + 'static>(
-    epoch: Option<u64>,
+    project: Option<u64>,
+    editor: Option<u64>,
     result: T,
     then: impl FnOnce(&mut Studio, &App, &Models, T) + Send + 'static,
 ) {
-    deliver_then(epoch, result, then, Studio::publish);
+    deliver_then(project, editor, result, then, Studio::publish);
 }
 
 /// [`deliver`] with the publish after `then` chosen by the caller.
 fn deliver_then<T: Send + 'static>(
-    epoch: Option<u64>,
+    project: Option<u64>,
+    editor: Option<u64>,
     result: T,
     then: impl FnOnce(&mut Studio, &App, &Models, T) + Send + 'static,
     publish: impl FnOnce(&Studio, &App, &Models) + Send + 'static,
 ) {
     let _ = slint::invoke_from_event_loop(move || {
         Shell::with(|shell, app| {
-            if stale(epoch) {
+            if stale(project, editor) {
                 return;
             }
             {
@@ -658,10 +723,17 @@ fn spawn_at<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     then: impl FnOnce(&mut Studio, &App, &Models, T) + Send + 'static,
 ) {
-    // Art is of the project open when it was asked for: a strip still
-    // decoding when another project opens is dropped, not filed under it.
-    let epoch = project_epoch();
-    concat_host::scheduler().submit(priority, move || deliver(Some(epoch), work(), then));
+    // Art belongs to the active editor runtime on the open project: tearing
+    // down the editor back to chat cancels queued work and drops in-flight
+    // results without affecting project-scoped jobs.
+    let project = project_epoch();
+    let editor = editor_epoch();
+    concat_host::scheduler().submit(priority, move || {
+        if stale(Some(project), Some(editor)) {
+            return;
+        }
+        deliver(Some(project), Some(editor), work(), then)
+    });
 }
 
 /// Runs `body` on the event-loop thread from anywhere, with a full publish
@@ -745,7 +817,7 @@ pub fn pick_files_then(
 fn on_ui_gated(epoch: Option<u64>, body: impl FnOnce(&mut Studio, &App, &Models) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || {
         Shell::with(|shell, app| {
-            if stale(epoch) {
+            if stale(epoch, None) {
                 return;
             }
             {
@@ -1174,16 +1246,16 @@ mod epoch_tests {
     fn a_result_from_an_earlier_project_is_stale() {
         let then = super::project_epoch();
         assert!(
-            !super::stale(None),
+            !super::stale(None, None),
             "work that is nobody's project is never stale"
         );
-        assert!(!super::stale(Some(then)));
+        assert!(!super::stale(Some(then), None));
         super::next_project_epoch();
         assert!(
-            super::stale(Some(then)),
+            super::stale(Some(then), None),
             "the project it was made in has closed"
         );
-        assert!(!super::stale(Some(super::project_epoch())));
+        assert!(!super::stale(Some(super::project_epoch()), None));
     }
 }
 
@@ -1284,6 +1356,7 @@ mod lane_tests {
     #[test]
     fn a_closed_projects_waiting_jobs_never_run() {
         use concat_host::jobs::sched::Lane;
+        let _epoch = super::epoch_test_lock();
         let _turn = WORKERS.lock().unwrap_or_else(|held| held.into_inner());
         let workers = concat_host::jobs::scheduler()
             .budget()
@@ -1337,6 +1410,113 @@ mod lane_tests {
         assert!(
             which.recv_timeout(Duration::from_millis(200)).is_err(),
             "the closed project's job ran"
+        );
+    }
+
+    /// Tearing down the editor cancels queued editor work (frames, prefetcher
+    /// art/proxies) and stales editor-scoped results without touching the
+    /// project epoch or cancelling queued project jobs (merge, captions, TTS,
+    /// reframe).
+    #[test]
+    fn next_editor_epoch_cancels_editor_jobs_and_keeps_project_jobs_alive() {
+        use concat_host::jobs::sched::Lane;
+        let _epoch = super::epoch_test_lock();
+        let _turn = WORKERS.lock().unwrap_or_else(|held| held.into_inner());
+        let bg_workers = concat_host::jobs::scheduler()
+            .budget()
+            .lane(Lane::Background)
+            .workers;
+        let frame_workers = concat_host::jobs::scheduler()
+            .budget()
+            .lane(Lane::Frame)
+            .workers;
+
+        let (release_bg, held_bg) = mpsc::channel::<()>();
+        let held_bg = Arc::new(Mutex::new(held_bg));
+        let started_bg = Arc::new(AtomicUsize::new(0));
+        for _ in 0..bg_workers {
+            let held = Arc::clone(&held_bg);
+            let started = Arc::clone(&started_bg);
+            super::submit(Lane::Background, "hold bg", None, move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                let _ = held.lock().expect("bg gate").recv();
+            });
+        }
+        let (release_frame, held_frame) = mpsc::channel::<()>();
+        let held_frame = Arc::new(Mutex::new(held_frame));
+        let started_frame = Arc::new(AtomicUsize::new(0));
+        for _ in 0..frame_workers {
+            let held = Arc::clone(&held_frame);
+            let started = Arc::clone(&started_frame);
+            super::submit(Lane::Frame, "hold frame", None, move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                let _ = held.lock().expect("frame gate").recv();
+            });
+        }
+        let waited = Instant::now();
+        while started_bg.load(Ordering::SeqCst) < bg_workers
+            || started_frame.load(Ordering::SeqCst) < frame_workers
+        {
+            assert!(
+                waited.elapsed() < Duration::from_secs(10),
+                "workers never filled"
+            );
+            std::thread::yield_now();
+        }
+
+        let project = super::project_epoch();
+        let editor = super::editor_epoch();
+        let (ran_tx, ran_rx) = mpsc::channel();
+        let project_tx = ran_tx.clone();
+        super::submit(
+            Lane::Background,
+            "project job stays alive",
+            Some(project),
+            move || {
+                let _ = project_tx.send("project");
+            },
+        );
+        let editor_tx = ran_tx.clone();
+        super::submit(
+            Lane::Frame,
+            "editor frame cancelled",
+            Some(super::editor_owner_id(editor)),
+            move || {
+                let _ = editor_tx.send("editor-frame");
+            },
+        );
+
+        super::next_editor_epoch();
+
+        assert_eq!(
+            super::project_epoch(),
+            project,
+            "tearing down editor must not bump project_epoch"
+        );
+        assert!(
+            super::editor_epoch() > editor,
+            "next_editor_epoch must advance editor_epoch"
+        );
+        assert!(
+            !super::stale(Some(project), None),
+            "project-scoped delivery must stay fresh"
+        );
+        assert!(
+            super::stale(Some(project), Some(editor)),
+            "editor-scoped delivery from ended editor epoch must be stale"
+        );
+
+        for _ in 0..bg_workers {
+            let _ = release_bg.send(());
+        }
+        for _ in 0..frame_workers {
+            let _ = release_frame.send(());
+        }
+
+        assert_eq!(ran_rx.recv_timeout(PROMPTLY * 5), Ok("project"));
+        assert!(
+            ran_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "cancelled editor frame job must not run"
         );
     }
 

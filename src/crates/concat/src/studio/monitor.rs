@@ -170,7 +170,7 @@ impl Studio {
         self.titles_tried = Some(attempt);
         let titles = std::sync::Arc::clone(&self.host.titles);
         let project = self.project().clone();
-        crate::host::spawn_in_project_publishing(
+        crate::host::spawn_editor_publishing(
             move || {
                 titles.paint_live_all(&project, width, height);
             },

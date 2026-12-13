@@ -907,7 +907,7 @@
   "settings.off": "Wył.",
   "settings.offClickRulerPast": "Wyłączone: kliknięcie linijki za ostatnim klipem ustawia tam głowicę odtwarzania, a klip umieszczony na głowicy trafia tam razem z nią. Włączone: głowica nigdy nie wychodzi poza zawartość.",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "Oryginalne źródło",
   "settings.packageOpened": "PAO {0} został pobrany i otwarty w instalatorze pakietów. Zainstaluj go tam, a potem uruchom PAO ponownie.",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

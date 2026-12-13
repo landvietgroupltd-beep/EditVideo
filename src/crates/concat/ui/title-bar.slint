@@ -149,6 +149,9 @@ export component TitleBar inherits Rectangle {
     in property <bool> maximized;
     /// Light chat-first mode: the manual editor Workspace is not instantiated.
     in property <bool> chat-mode;
+    /// Show the chat/editor mode switch (only when a project workspace is
+    /// active, never on the launch screen or over a batch progress panel).
+    in property <bool> show-mode: false;
 
     callback begin-drag();
     callback toggle-maximize();
@@ -297,7 +300,7 @@ export component TitleBar inherits Rectangle {
         }
 
         // Mode switch between chat-first light mode and the manual editor.
-        if !root.minimal && !root.covered: VerticalLayout {
+        if root.show-mode && !root.minimal && !root.covered: VerticalLayout {
             alignment: center;
             padding-right: 4px;
 

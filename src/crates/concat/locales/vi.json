@@ -907,7 +907,7 @@
   "settings.off": "Tắt",
   "settings.offClickRulerPast": "Khi tắt, nhấp vào thước sau clip cuối sẽ đặt đầu phát tại đó và clip thêm vào sẽ theo đầu phát. Khi bật, đầu phát không thể vượt ra ngoài phần nội dung.",
   "settings.openEditorOnStart": "Mở trình chỉnh sửa khi khởi động",
-  "settings.openEditorOnStartHint": "Mở thẳng giao diện chỉnh sửa đầy đủ thay vì chế độ chat nhẹ",
+  "settings.openEditorOnStartHint": "Mở thẳng trình chỉnh sửa đầy đủ thay vì chế độ chat nhẹ. Có hiệu lực ở lần khởi động PAO tiếp theo.",
   "settings.originalSource": "Nguồn chính thức",
   "settings.packageOpened": "PAO {0} đã được tải xuống và mở bằng trình cài đặt gói. Hãy cài đặt tại đó rồi khởi động lại PAO.",
   "settings.paoBasedOn": "PAO được xây dựng trên Concat của Jareer Abdullah và các cộng tác viên (github.com/jub0t/Concat), và cũng như Concat, PAO là phần mềm tự do theo giấy phép GNU AGPL-3.0 trở lên.",

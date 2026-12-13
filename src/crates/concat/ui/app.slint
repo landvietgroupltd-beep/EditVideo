@@ -806,6 +806,7 @@ export component App inherits Window {
                 can-close: root.export.phase != ExportPhase.running;
                 maximized: root.window-maximized;
                 chat-mode: root.chat-mode;
+                show-mode: !root.on-start && !root.batch-panel.shown;
                 begin-drag => { root.titlebar-begin-drag(); }
                 toggle-maximize => { root.titlebar-toggle-maximize(); }
                 minimize => { root.titlebar-minimize(); }
@@ -829,7 +830,7 @@ export component App inherits Window {
 
             // A finished tab's project is open: where its video went, its
             // caption, what to check.
-            if !root.phone && root.batch-panel.strip && !Editor.preview-full: BatchDoneStrip {
+            if !root.phone && !root.on-start && root.batch-panel.strip && !Editor.preview-full: BatchDoneStrip {
                 data: root.batch-panel;
                 review: root.batch-review;
                 chat-mode: root.chat-mode;
@@ -1063,6 +1064,7 @@ export component App inherits Window {
         width: root.width;
         height: root.height - root.sheets-top;
         phone: root.phone;
+        chat-mode: root.chat-mode;
         data: root.export;
         preview-frame: Editor.preview-frame;
         playhead: Editor.playhead;

@@ -907,7 +907,7 @@
   "settings.off": "끔",
   "settings.offClickRulerPast": "Off, a click on the ruler past the last clip lands the playhead there, and a clip placed at the playhead goes with it. On, the playhead never leaves the content.",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "원본 출처",
   "settings.packageOpened": "PAO {0}을(를) 다운로드하여 패키지 설치 프로그램에서 열었습니다. 거기서 설치한 뒤 PAO를 다시 시작하세요.",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

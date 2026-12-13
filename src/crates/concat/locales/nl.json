@@ -907,7 +907,7 @@
   "settings.off": "Uit",
   "settings.offClickRulerPast": "Uit: een klik op de liniaal voorbij de laatste clip zet de afspeelkop daar neer, en een clip die bij de afspeelkop wordt geplaatst gaat mee. Aan: de afspeelkop verlaat nooit de inhoud.",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "Oorspronkelijke bron",
   "settings.packageOpened": "PAO {0} is gedownload en geopend in het pakketinstallatieprogramma. Installeer het daar en start PAO opnieuw.",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

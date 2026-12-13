@@ -649,6 +649,9 @@ export component ExportDialog inherits Rectangle {
     in property <ExportData> data;
     /// A finger drives it: the body scrolls under a drag as well as a wheel.
     in property <bool> phone;
+    /// Light chat-first mode: no preview compositor is running, so the
+    /// preview scrubber section is hidden and Export works without a frame.
+    in property <bool> chat-mode;
     /// How far the system's bars reach into the window (its
     /// safe-area-insets; zero on a desk). The sheet's panel runs behind
     /// them; its header, its body and its buttons stay inside (#353).
@@ -821,7 +824,7 @@ export component ExportDialog inherits Rectangle {
                         VerticalLayout {
                             alignment: start;
                             horizontal-stretch: 1;
-                            PreviewSection {
+                            if !root.chat-mode: PreviewSection {
                                 first: true;
                                 frame: root.preview-frame;
                                 playhead: root.playhead;
@@ -830,7 +833,7 @@ export component ExportDialog inherits Rectangle {
                                 see-through: root.data.see-through;
                                 seek(seconds) => { root.seek(seconds); }
                             }
-                            SummarySection { data: root.data; }
+                            SummarySection { first: root.chat-mode; data: root.data; }
                             DestinationSection {
                                 data: root.data;
                                 phone: root.phone;
@@ -863,7 +866,7 @@ export component ExportDialog inherits Rectangle {
                         VerticalLayout {
                             alignment: start;
                             horizontal-stretch: 1;
-                            PreviewSection {
+                            if !root.chat-mode: PreviewSection {
                                 first: true;
                                 frame: root.preview-frame;
                                 playhead: root.playhead;
@@ -872,7 +875,7 @@ export component ExportDialog inherits Rectangle {
                                 see-through: root.data.see-through;
                                 seek(seconds) => { root.seek(seconds); }
                             }
-                            SummarySection { data: root.data; }
+                            SummarySection { first: root.chat-mode; data: root.data; }
                         }
 
                         VerticalLayout {

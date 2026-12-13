@@ -907,7 +907,7 @@
   "settings.off": "Apagado",
   "settings.offClickRulerPast": "Desactivado, un clic en la regla más allá del último clip lleva el cabezal allí, y un clip colocado en el cabezal va con él. Activado, el cabezal nunca sale del contenido.",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "Fuente original",
   "settings.packageOpened": "PAO {0} se ha descargado y está abierto en el instalador de paquetes. Instálalo ahí y vuelve a abrir PAO.",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

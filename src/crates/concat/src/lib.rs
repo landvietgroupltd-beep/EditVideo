@@ -2167,9 +2167,17 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         "import" | "export" | "settings" | "assistant" | "zoom-in" | "zoom-out" | "start"
         | "end" | "prev-edit" | "next-edit" | "snap" | "magnetic" | "linkage" | "pan"
         | "preview-axis" | "preview-full" => {
-            Shell::with(|_, app| app.invoke_app_menu_selected(action.clone()));
+            Shell::with(|shell, app| {
+                if shell.studio.borrow().chat_mode() && !keymap::allowed_in_chat(action.as_str()) {
+                    return;
+                }
+                app.invoke_app_menu_selected(action.clone());
+            });
         }
         _ => Shell::with(|shell, app| {
+            if shell.studio.borrow().chat_mode() && !keymap::allowed_in_chat(action.as_str()) {
+                return;
+            }
             shell.studio.borrow_mut().shortcut(action.as_str());
             shell.studio.borrow_mut().refresh_art();
             shell.studio.borrow().publish(&app, &shell.models);
@@ -2277,6 +2285,12 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                 if typing(&app) && text_edit_shortcut(&app, action) {
                     handled = true;
                 }
+                return;
+            }
+            // In light chat-first mode no timeline or monitor exists on
+            // screen: gate editor-only shortcuts so keys never mutate an
+            // invisible timeline.
+            if shell.studio.borrow().chat_mode() && !keymap::allowed_in_chat(action) {
                 return;
             }
             handled = true;
@@ -2677,6 +2691,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         Shell::with(|shell, app| {
             let to_editor = {
                 let mut state = shell.studio.borrow_mut();
+                if state.on_start || state.session.is_none() {
+                    return;
+                }
                 let to_editor = state.chat_mode();
                 state.set_editor_mode(to_editor);
                 to_editor
@@ -3063,7 +3080,13 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                     let _asked = studio::Asked::by("menu");
                     let mut state = shell.studio.borrow_mut();
                     state.open_menu = -1;
-                    match action.as_str() {
+                    let menu_action =
+                        if state.chat_mode() && !keymap::menu_allowed_in_chat(action.as_str()) {
+                            ""
+                        } else {
+                            action.as_str()
+                        };
+                    match menu_action {
                         "add-selected" => state.handle(Msg::Media(MediaMsg::AddSelectedAtPlayhead)),
                         // The launch screen's own verb, from the menu bar:
                         // the picker, the check and the notice are all one

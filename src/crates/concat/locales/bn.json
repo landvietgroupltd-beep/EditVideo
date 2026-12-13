@@ -907,7 +907,7 @@
   "settings.off": "বন্ধ",
   "settings.offClickRulerPast": "বন্ধ থাকলে, শেষ ক্লিপের পরে রুলারে ক্লিক করলে প্লেহেড সেখানে গিয়ে বসে, আর প্লেহেডে রাখা ক্লিপও সঙ্গে যায়। চালু থাকলে প্লেহেড কখনো কনটেন্টের বাইরে যায় না।",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "মূল সোর্স",
   "settings.packageOpened": "PAO {0} ডাউনলোড হয়ে প্যাকেজ ইনস্টলারে খোলা আছে। সেখানে ইনস্টল করুন, তারপর PAO আবার চালু করুন।",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

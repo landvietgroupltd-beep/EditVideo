@@ -907,7 +907,7 @@
   "settings.off": "Nonaktif",
   "settings.offClickRulerPast": "Jika nonaktif, klik pada penggaris setelah klip terakhir akan memindahkan penanda putar ke sana, dan klip yang ditaruh di penanda putar ikut ke sana. Jika aktif, penanda putar tidak pernah keluar dari konten.",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "Sumber asli",
   "settings.packageOpened": "PAO {0} sudah diunduh dan terbuka di penginstal paket. Instal di sana, lalu jalankan PAO lagi.",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

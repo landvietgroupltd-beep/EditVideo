@@ -907,7 +907,7 @@
   "settings.off": "關",
   "settings.offClickRulerPast": "關閉時，在尺標上點按最後一個片段之後的位置，播放磁頭會停在該處，放置於播放磁頭的片段也隨之落在該處。開啟時，播放磁頭永遠不會離開內容範圍。",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "原始來源",
   "settings.packageOpened": "PAO {0} 已下載並在套件安裝程式中開啟。請在那裡安裝，然後重新啟動 PAO。",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

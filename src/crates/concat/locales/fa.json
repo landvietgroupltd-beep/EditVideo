@@ -907,7 +907,7 @@
   "settings.off": "خاموش",
   "settings.offClickRulerPast": "در حالت خاموش، با کلیک روی خط‌کش بعد از آخرین کلیپ، نشانگر پخش همان‌جا قرار می‌گیرد و کلیپ قرارگرفته در نشانگر پخش نیز به همان نقطه می‌رود. در حالت On، نشانگر پخش هیچ‌وقت از محدوده محتوا خارج نمی‌شود.",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "منبع اصلی",
   "settings.packageOpened": "PAO {0} بارگیری شده و در نصب‌کنندهٔ بسته باز است. آن را همان‌جا نصب کنید و سپس PAO را دوباره اجرا کنید.",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

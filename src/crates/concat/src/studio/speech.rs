@@ -19,6 +19,7 @@ impl Studio {
     /// for another when it ends.
     pub(super) fn plan_cards(&mut self) {
         if !self.editor_active() {
+            self.editor.cards_planned = false;
             return;
         }
         self.editor.cards_planned = true;

@@ -259,8 +259,21 @@ impl MonitorPane {
                 studio.prefs.save(&studio.host.dirs);
             }
             MonitorMsg::Opened => self.failed = false,
-            MonitorMsg::Closed => self.image = slint::Image::default(),
+            MonitorMsg::Closed => {
+                self.image = slint::Image::default();
+                self.busy = false;
+                self.wanted = false;
+                self.refining = false;
+                self.inexact = false;
+                self.asked = None;
+                self.rest.stop();
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
     }
 
     /// Puts a worker's frame on the monitor, or says once why it could not.

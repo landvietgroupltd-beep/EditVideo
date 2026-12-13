@@ -57,12 +57,32 @@ impl Studio {
         editor.set_keys_preview_axis(hint("preview-axis").into());
         if self.editor_active() {
             self.publish_lanes(app, models);
+        } else {
+            self.publish_chat_editor_state(app);
         }
         self.publish_chrome(app, models);
         if self.editor_active() {
             self.publish_dock(app, models);
         }
         self.publish_assistant(app, models);
+    }
+
+    /// Publishes the minimal `Editor` global properties needed in chat-first
+    /// mode (Export dialog and undo/redo availability) without rendering any
+    /// preview frame or rebuilding timeline lane models.
+    fn publish_chat_editor_state(&self, app: &App) {
+        let editor = app.global::<Editor>();
+        let duration = self.duration();
+        editor.set_duration_seconds(duration);
+        editor.set_preview_duration(duration);
+        editor.set_frame_rate(self.frame_rate());
+        editor.set_playhead(0.0);
+        editor.set_preview_frame(slint::Image::default());
+        let (can_undo, can_redo) = self.session.as_ref().map_or((false, false), |session| {
+            (session.can_undo(), session.can_redo())
+        });
+        editor.set_can_undo(can_undo);
+        editor.set_can_redo(can_redo);
     }
 
     /// The bin's cards and nothing else: what the scrub copies' progress

@@ -907,7 +907,7 @@
   "settings.off": "オフ",
   "settings.offClickRulerPast": "オフの場合、最後のクリップより後ろのルーラーをクリックすると再生ヘッドがそこに移動し、再生ヘッドに置いたクリップも一緒に移動します。オンの場合、再生ヘッドはコンテンツの外に出ません。",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "元の配布元",
   "settings.packageOpened": "PAO {0} をダウンロードし、パッケージインストーラーで開きました。そこでインストールしてから PAO を起動し直してください。",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

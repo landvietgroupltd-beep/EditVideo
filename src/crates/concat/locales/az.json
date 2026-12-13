@@ -907,7 +907,7 @@
   "settings.off": "Deaktiv",
   "settings.offClickRulerPast": "Deaktiv olduqda, xətkeşdə sonuncu klipdən sonra klik oxutma başlığını ora qoyur və oxutma başlığına qoyulan klip onunla gedir. Aktiv olduqda oxutma başlığı heç vaxt məzmundan kənara çıxmır.",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "Orijinal mənbə",
   "settings.packageOpened": "PAO {0} yüklənib və paket quraşdırıcısında açıqdır. Orada quraşdırın, sonra PAO-ı yenidən başladın.",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

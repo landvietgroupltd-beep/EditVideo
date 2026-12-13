@@ -907,7 +907,7 @@
   "settings.off": "Ki",
   "settings.offClickRulerPast": "Kikapcsolva a vonalzón az utolsó klip utáni kattintás oda teszi a lejátszófejet, és a lejátszófejhez helyezett klip is oda kerül. Bekapcsolva a lejátszófej sosem hagyja el a tartalmat.",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "Eredeti forrás",
   "settings.packageOpened": "A PAO {0} letöltődött, és meg van nyitva a csomagtelepítőben. Telepítsd ott, majd indítsd újra a PAO-t.",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

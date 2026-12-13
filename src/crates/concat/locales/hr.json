@@ -907,7 +907,7 @@
   "settings.off": "Isključeno",
   "settings.offClickRulerPast": "Isključeno: klik na ravnalo iza zadnjeg klipa spušta playhead tamo, a klip postavljen na playhead ide s njim. Uključeno: playhead nikad ne napušta sadržaj.",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "Izvorni izvor",
   "settings.packageOpened": "PAO {0} je preuzet i otvoren u instalacijskom programu za pakete. Instalirajte ga ondje, a zatim ponovno pokrenite PAO.",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

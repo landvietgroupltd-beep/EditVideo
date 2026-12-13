@@ -907,7 +907,7 @@
   "settings.off": "بند",
   "settings.offClickRulerPast": "آف ہونے پر، آخری کلپ سے آگے رولر پر کلک پلے ہیڈ کو وہیں لے جاتا ہے، اور پلے ہیڈ پر رکھا کلپ بھی وہیں جاتا ہے۔ آن ہونے پر، پلے ہیڈ کبھی مواد سے باہر نہیں جاتا۔",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "اصل ماخذ",
   "settings.packageOpened": "PAO {0} ڈاؤن لوڈ ہو کر پیکج انسٹالر میں کھلا ہے۔ اسے وہاں انسٹال کریں، پھر PAO دوبارہ شروع کریں۔",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

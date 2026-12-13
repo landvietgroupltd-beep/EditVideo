@@ -182,7 +182,9 @@ impl Studio {
                 match outcome {
                     Ok(id) => {
                         rendered.keep = true;
-                        studio.selection = vec![id];
+                        if studio.editor_active() {
+                            studio.selection = vec![id];
+                        }
                         studio.transition_selected = None;
                         studio.request_media_art();
                         studio.request_preview();

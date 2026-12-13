@@ -907,7 +907,7 @@
   "settings.off": "כבוי",
   "settings.offClickRulerPast": "כשכבוי, לחיצה על הסרגל אחרי הקליפ האחרון מעבירה לשם את סמן ההפעלה, וקליפ שמונח בסמן ההפעלה הולך איתו. כשמופעל, סמן ההפעלה לעולם לא יוצא מהתוכן.",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "המקור המקורי",
   "settings.packageOpened": "PAO {0} הורד ופתוח במתקין החבילות. יש להתקין אותו שם, ואז להפעיל שוב את PAO.",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

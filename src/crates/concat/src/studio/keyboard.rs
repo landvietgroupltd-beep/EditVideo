@@ -12,6 +12,9 @@ impl Studio {
     /// menu's own handler in lib.rs, so a key and the row that advertises
     /// it are one thing.
     pub fn shortcut(&mut self, action: &str) {
+        if self.chat_mode() && !keymap::allowed_in_chat(action) {
+            return;
+        }
         log::debug!("shortcut: {action}");
         match action {
             // The selected clips when there are any, as the tray's button

@@ -33,9 +33,17 @@ impl Studio {
     }
 
     /// Tears down the editor's GPU/preview surfaces, audio playback clips and
-    /// cheap-to-rebuild art caches while keeping the open `Session` intact.
+    /// cheap-to-rebuild art caches while keeping the open `Session` and any
+    /// project-scoped background jobs (merge, captions, TTS, reframe, saves)
+    /// alive.
     pub(crate) fn teardown_editor_runtime(&mut self) {
         self.pause();
+        self.flush_commit();
+        self.selection.clear();
+        self.transition_selected = None;
+        self.media.selected.clear();
+        self.menu_target = None;
+        self.menu_media = None;
         self.preview_full = false;
         self.source = None;
         self.audition = None;
@@ -51,11 +59,16 @@ impl Studio {
         self.enhance_previewing = None;
         self.cancel_voices();
         self.region_job = None;
-        crate::host::next_project_epoch();
+        // Cancel only editor-owned preview/title/art/proxy/filmstrip/waveform
+        // work; never bump project_epoch() here so running merge, captions,
+        // TTS, reframe or save jobs stay alive on the open project.
+        crate::host::next_editor_epoch();
         self.forget_art();
         self.art_stamp = None;
         self.proxied.clear();
         self.flat = None;
+        self.titles_painting = false;
+        self.titles_tried = None;
         self.title_blocks.clear();
         self.handle(crate::panes::Msg::Monitor(
             crate::panes::monitor::MonitorMsg::Closed,
@@ -934,29 +947,219 @@ pub(super) fn unread_count(unread: concat_project::UnreadSummary) -> String {
 
 #[cfg(test)]
 mod editor_runtime_tests {
-    use super::EditorRuntime;
+    use super::*;
 
-    #[test]
-    fn chat_mode_skips_preview_and_media_jobs_on_open() {
-        let rt = EditorRuntime::new(false, false);
-        assert!(!rt.active);
-        assert!(!rt.should_start_media_jobs());
-        assert!(!rt.shaders_warmed);
-        assert!(!rt.cards_planned);
+    fn unique_temp_root(tag: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("pao-chat-mode-{tag}-{}-{n}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create test temp dir");
+        root
+    }
+
+    fn make_studio_and_project(tag: &str) -> (std::path::PathBuf, Studio, ProjectInfo, String) {
+        let root = unique_temp_root(tag);
+        let dirs = concat_host::AppDirs::under(&root.join("app"));
+        let projects_dir = root.join("projects");
+        std::fs::create_dir_all(&projects_dir).expect("create projects dir");
+
+        let info = projects::create(
+            &projects_dir.to_string_lossy(),
+            "Chat Light Mode Test",
+            1080,
+            1920,
+            30,
+            1,
+            model::OPAQUE_BLACK,
+        )
+        .expect("create project");
+
+        // A real file on disk so proxy::path_for stat succeeds when proxies are enabled.
+        let clip_path = std::path::Path::new(&info.path).join("clip.mp4");
+        std::fs::write(&clip_path, b"synthetic media placeholder").expect("write clip file");
+
+        let mut session = Session::open_info(&info).expect("open session for fixture");
+        let media_view = session
+            .apply(Command::AddMedia {
+                item: concat_project::commands::NewMedia {
+                    path: clip_path.to_string_lossy().into_owned(),
+                    name: "clip.mp4".to_owned(),
+                    duration: Some(12.0),
+                    kind: model::MediaKind::Video,
+                    width: Some(1080),
+                    height: Some(1920),
+                    frame_rate: Some(30.0),
+                    frame_rate_fraction: Some("30/1".to_owned()),
+                    video_codec: Some("h264".to_owned()),
+                    audio_codec: Some("aac".to_owned()),
+                    has_audio: true,
+                    audio_tracks: Vec::new(),
+                    origin: None,
+                    color_space: model::ColorSpace::default(),
+                },
+            })
+            .expect("add media");
+        let media_id = media_view.created_id.expect("media id");
+        session
+            .apply(Command::AddClipAtFirstFree {
+                media_id: media_id.clone(),
+                start: 0.0,
+            })
+            .expect("add clip");
+        session.save(None).expect("save fixture project");
+        drop(session);
+
+        let host = crate::host::Host::start_in(dirs).expect("start isolated host");
+        let studio = Studio::new(host);
+        (root, studio, info, media_id)
     }
 
     #[test]
-    fn switching_to_editor_warms_once_and_back_to_chat_disables_jobs() {
-        let mut rt = EditorRuntime::new(false, false);
-        assert_eq!(rt.activate(), (true, true));
-        assert!(rt.should_start_media_jobs());
-        rt.cards_planned = true;
+    fn chat_mode_open_project_queues_no_media_jobs_and_editor_starts_them() {
+        let _epoch = crate::host::epoch_test_lock();
+        let (root, mut studio, info, media_id) = make_studio_and_project("open-switch");
+        // Enable scrub copies so switching to editor must also queue proxy work.
+        studio.prefs.scrub_copies = Some(true);
+        assert!(studio.chat_mode(), "default startup mode must be chat");
 
-        rt.deactivate();
-        assert!(!rt.should_start_media_jobs());
+        studio
+            .open_project(info)
+            .expect("open project in chat mode");
+        assert!(studio.session.is_some());
+        assert_eq!(studio.timeline().clips.len(), 1);
+        assert!(studio.duration() > 0.0);
+        assert!((studio.frame_rate() - 30.0).abs() < 0.01);
 
-        // Second activation does not re-warm shaders or re-plan cards.
-        assert_eq!(rt.activate(), (false, false));
-        assert!(rt.should_start_media_jobs());
+        // Chat mode: opening a real project queues no preview, art, waveform,
+        // filmstrip or proxy work, even after refresh_art().
+        studio.refresh_art();
+        assert!(
+            !studio.monitor.is_busy(),
+            "no preview frame request in chat mode"
+        );
+        assert!(
+            studio.art_pending.is_empty(),
+            "no poster/waveform/filmstrip jobs in chat mode: {:?}",
+            studio.art_pending
+        );
+        assert!(
+            studio.window_pending.is_empty(),
+            "no filmstrip window jobs in chat mode"
+        );
+        assert!(
+            studio.proxied.is_empty(),
+            "no proxy jobs queued in chat mode"
+        );
+        assert!(!studio.editor.shaders_warmed);
+        assert!(!studio.editor.cards_planned);
+
+        // Export dialog metadata works in chat mode without any preview frame.
+        studio.handle(crate::panes::Msg::Export(
+            crate::panes::export::ExportMsg::Open,
+        ));
+        let export = studio.export.data(&studio);
+        assert!(!export.empty);
+        assert!(!export.duration.is_empty());
+        assert!(!export.format.is_empty());
+        studio.handle(crate::panes::Msg::Export(
+            crate::panes::export::ExportMsg::Close,
+        ));
+
+        // Editor-only shortcuts are gated in chat mode and cannot edit the
+        // invisible timeline.
+        studio.playhead = 5.0;
+        studio.shortcut("select-all");
+        assert!(studio.selection.is_empty(), "select-all gated in chat mode");
+        studio.shortcut("split");
+        studio.shortcut("delete");
+        studio.shortcut("ripple-delete");
+        assert_eq!(
+            studio.timeline().clips.len(),
+            1,
+            "timeline must stay untouched by editor shortcuts in chat mode"
+        );
+
+        // Switch to editor mode: preview, poster, waveform, filmstrip, proxy,
+        // shaders and cards all start.
+        studio.set_editor_mode(true);
+        assert!(studio.editor_active());
+        assert!(
+            studio.monitor.is_busy(),
+            "switching to editor must request a preview frame"
+        );
+        assert!(
+            studio.art_pending.contains(&poster_key(&media_id)),
+            "switching to editor must queue media poster art"
+        );
+        assert!(
+            studio.art_pending.contains(&art_key(&media_id, None)),
+            "switching to editor must queue audio waveform"
+        );
+        assert!(
+            studio.art_pending.contains(&strip_key(&media_id)),
+            "switching to editor must queue video filmstrip"
+        );
+        assert!(
+            studio.proxied.contains(&media_id),
+            "switching to editor must queue video proxy when scrub copies are on"
+        );
+        assert!(studio.editor.shaders_warmed);
+        assert!(studio.editor.cards_planned);
+
+        // Select a clip in editor mode, then switch back to chat mode:
+        // selection clears, editor_epoch advances, project_epoch stays intact.
+        studio.shortcut("select-all");
+        assert_eq!(studio.selection.len(), 1);
+        let project_epoch_before = crate::host::project_epoch();
+        let editor_epoch_before = crate::host::editor_epoch();
+
+        studio.set_editor_mode(false);
+        assert!(studio.chat_mode());
+        assert!(
+            studio.selection.is_empty(),
+            "switching back to chat must clear clip selection"
+        );
+        assert_eq!(
+            crate::host::project_epoch(),
+            project_epoch_before,
+            "teardown_editor_runtime must not bump project_epoch"
+        );
+        assert!(
+            crate::host::editor_epoch() > editor_epoch_before,
+            "teardown_editor_runtime must bump editor_epoch"
+        );
+        assert!(!studio.monitor.is_busy());
+        assert!(studio.art_pending.is_empty());
+        assert!(studio.proxied.is_empty());
+
+        studio.assistant_quit();
+        let _ = studio.close_project();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn package_reload_in_chat_mode_replans_cards_on_editor_switch() {
+        let _epoch = crate::host::epoch_test_lock();
+        let (root, mut studio, _info, _media_id) = make_studio_and_project("reload-cards");
+        // Enter editor mode once so cards_planned becomes true.
+        studio.set_editor_mode(true);
+        assert!(studio.editor.cards_planned);
+
+        // Return to chat mode and trigger plan_cards (as reload_packages does).
+        studio.set_editor_mode(false);
+        studio.plan_cards();
+        assert!(
+            !studio.editor.cards_planned,
+            "plan_cards in chat mode must clear cards_planned so the next editor switch replans"
+        );
+
+        // Next switch back to editor replans cards without re-warming shaders.
+        studio.set_editor_mode(true);
+        assert!(studio.editor.cards_planned);
+
+        studio.assistant_quit();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

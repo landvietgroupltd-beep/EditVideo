@@ -377,6 +377,20 @@ impl Prefetcher {
             .collect()
     }
 
+    /// Drops every queued job not yet started and forgets the playback cursor
+    /// and any frames held ahead of it. Workers finish whatever job they are
+    /// already running; jobs submitted afterwards run as usual.
+    pub fn clear_pending(&self) {
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        *lock(&self.shared.cursor) = None;
+        lock(&self.shared.pinned).clear();
+        let mut queue = lock(&self.lane.queue);
+        for lane in &mut queue.lanes {
+            lane.clear();
+        }
+        lock(&self.shared.queued).clear();
+    }
+
     /// Blocks until every queued job has run. For tests and for a caller
     /// that must know the pool is warm; the window never waits here.
     pub fn drain(&self) {

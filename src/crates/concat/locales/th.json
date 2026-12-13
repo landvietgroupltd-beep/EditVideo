@@ -907,7 +907,7 @@
   "settings.off": "ปิด",
   "settings.offClickRulerPast": "เมื่อปิด การคลิกบนไม้บรรทัดเลยคลิปสุดท้ายจะย้ายหัวเล่นไปตรงนั้น และคลิปที่วางที่หัวเล่นก็จะไปตรงนั้นด้วย เมื่อเปิด หัวเล่นจะไม่ออกนอกเนื้อหา",
   "settings.openEditorOnStart": "Open editor on startup",
-  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode",
+  "settings.openEditorOnStartHint": "Start straight in the full timeline editor instead of the light chat mode. Takes effect the next time PAO starts.",
   "settings.originalSource": "แหล่งต้นฉบับ",
   "settings.packageOpened": "ดาวน์โหลด PAO {0} แล้วและเปิดอยู่ในตัวติดตั้งแพ็กเกจ ติดตั้งที่นั่น แล้วเปิด PAO อีกครั้ง",
   "settings.paoBasedOn": "PAO is built on Concat by Jareer Abdullah and its contributors (github.com/jub0t/Concat), and like Concat it is free software under the GNU AGPL-3.0-or-later.",

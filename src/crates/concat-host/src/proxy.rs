@@ -26,6 +26,7 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use concat_core::frame::Signal;
@@ -146,10 +147,20 @@ pub fn ensure(
     }
     let source = media.to_owned();
     let size = size_for(width, height);
+    let generation = PROXY_GENERATION.load(Ordering::Acquire);
     set_progress(&source, Some(0.0));
+    let guard = InFlight {
+        source: source.clone(),
+        target: target.clone(),
+    };
     crate::scheduler().submit(Priority::Proxy, move || {
-        let written = write(&source, &target, size, range);
-        set_progress(&source, None);
+        let _guard = guard;
+        if PROXY_GENERATION.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let written = write_checked(&source, &target, size, range, || {
+            PROXY_GENERATION.load(Ordering::Acquire) != generation
+        });
         match written {
             Ok(()) => {
                 crate::scheduler()
@@ -157,14 +168,39 @@ pub fn ensure(
                     .adopt_proxy(Path::new(&source), target.clone());
                 log::info!("{source}: proxy written to {}", target.display());
             }
+            Err(error) if PROXY_GENERATION.load(Ordering::Acquire) != generation => {
+                log::debug!("{source}: proxy cancelled: {error}");
+            }
             Err(error) => log::warn!("{source}: no proxy: {error}"),
         }
-        writing
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&target);
     });
     true
+}
+
+/// Bumped whenever the editor tears down so queued or running proxy writes
+/// stop cleanly without touching project-scoped work.
+static PROXY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Stops queued and in-flight proxy writes cleanly.
+pub fn cancel_all() {
+    PROXY_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Cleans `writing()` and `preparing()` when a queued proxy job is dropped
+/// unrun or finishes on a worker.
+struct InFlight {
+    source: String,
+    target: PathBuf,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        set_progress(&self.source, None);
+        writing()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.target);
+    }
 }
 
 /// The proxies being written now, by target, so one is never queued
@@ -257,6 +293,19 @@ pub fn write(
     (width, height): (u32, u32),
     range: Option<ColorRange>,
 ) -> Result<(), String> {
+    write_checked(source, target, (width, height), range, || false)
+}
+
+fn write_checked(
+    source: &str,
+    target: &Path,
+    (width, height): (u32, u32),
+    range: Option<ColorRange>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
+    if cancelled() {
+        return Err("cancelled".to_owned());
+    }
     let info = concat_media::probe(source).map_err(|error| error.to_string())?;
     let (rate, signal) = info
         .video
@@ -313,6 +362,9 @@ pub fn write(
     let result = (|| {
         let mut written = 0u64;
         while let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? {
+            if cancelled() {
+                return Err("cancelled".to_owned());
+            }
             encoder
                 .write_frame(&frame)
                 .map_err(|error| error.to_string())?;

@@ -1044,14 +1044,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// that has only just been put in the dock is not there to take it on the
 /// turn that put it there.
 fn focus_soon() {
-    slint::Timer::single_shot(Duration::from_millis(30), || {
-        Shell::with(|shell, app| {
-            let Ok(mut studio) = shell.studio.try_borrow_mut() else {
-                return;
-            };
-            studio.assistant.focus += 1;
-            drop(studio);
-            shell.studio.borrow().publish_assistant(&app, &shell.models);
+    // Only schedule the focus timer when a Slint event loop is active
+    // (unit tests without a window backend have no event loop).
+    let _ = slint::invoke_from_event_loop(|| {
+        slint::Timer::single_shot(Duration::from_millis(30), || {
+            Shell::with(|shell, app| {
+                let Ok(mut studio) = shell.studio.try_borrow_mut() else {
+                    return;
+                };
+                studio.assistant.focus += 1;
+                drop(studio);
+                shell.studio.borrow().publish_assistant(&app, &shell.models);
+            });
         });
     });
 }

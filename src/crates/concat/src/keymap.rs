@@ -201,6 +201,26 @@ pub fn action(id: &str) -> Option<&'static Action> {
     ACTIONS.iter().find(|action| action.id == id)
 }
 
+/// Whether keyboard action `action` is allowed in light chat-first mode.
+/// Only document- and window-level actions stay active when no timeline or
+/// monitor is instantiated; every timeline, clip, playback and viewport
+/// shortcut is gated so keys never edit an invisible timeline.
+pub fn allowed_in_chat(action: &str) -> bool {
+    matches!(
+        action,
+        "save" | "undo" | "redo" | "export" | "settings" | "assistant"
+    )
+}
+
+/// Whether title-bar menu action `action` is allowed in light chat-first mode.
+pub fn menu_allowed_in_chat(action: &str) -> bool {
+    allowed_in_chat(action)
+        || matches!(
+            action,
+            "open" | "close-project" | "close-window" | "clear-cache" | "template" | "speech"
+        )
+}
+
 /// The action's name, in the language the window speaks now: what
 /// Settings › Shortcuts puts on the row, and what the toast naming a
 /// displaced action calls it. Each key is spelled in a literal call
@@ -816,6 +836,63 @@ mod tests {
             assert!(
                 !named.starts_with("shortcuts."),
                 "{}'s name is a key",
+                action.id
+            );
+        }
+    }
+
+    #[test]
+    fn chat_mode_gates_editor_only_shortcuts() {
+        for allowed in ["save", "undo", "redo", "export", "settings", "assistant"] {
+            assert!(
+                allowed_in_chat(allowed),
+                "{allowed} must stay active in chat mode"
+            );
+        }
+        for blocked in [
+            "import",
+            "select-all",
+            "copy",
+            "paste",
+            "duplicate",
+            "split",
+            "delete",
+            "ripple-delete",
+            "freeze",
+            "delete-left",
+            "delete-right",
+            "split-tool",
+            "mute",
+            "pan",
+            "snap",
+            "preview-axis",
+            "preview-full",
+            "zoom-in",
+            "zoom-out",
+            "play",
+            "start",
+            "end",
+            "step-back",
+            "step-back-10",
+            "step-forward",
+            "step-forward-10",
+            "prev-edit",
+            "next-edit",
+        ] {
+            assert!(
+                !allowed_in_chat(blocked),
+                "{blocked} must be gated in chat mode"
+            );
+        }
+        for action in ACTIONS {
+            let expected = matches!(
+                action.id,
+                "save" | "undo" | "redo" | "export" | "settings" | "assistant"
+            );
+            assert_eq!(
+                allowed_in_chat(action.id),
+                expected,
+                "unexpected chat gate for {}",
                 action.id
             );
         }
