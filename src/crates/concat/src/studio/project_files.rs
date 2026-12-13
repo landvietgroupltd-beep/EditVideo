@@ -5,6 +5,96 @@
 use super::*;
 
 impl Studio {
+    /// Whether the manual editor runtime is active: either explicitly on for
+    /// this session, or always on a phone (which uses `PhoneEditor`).
+    pub fn editor_active(&self) -> bool {
+        self.editor.should_start_media_jobs() || self.meters.phone
+    }
+
+    /// Whether the window is in light chat-first mode (editor uninstantiated).
+    pub fn chat_mode(&self) -> bool {
+        !self.editor_active()
+    }
+
+    /// Starts the preview compositor and background media art/analysis jobs
+    /// for the open project when the manual editor is active. In chat mode
+    /// this is a no-op so opening a project loads only the document.
+    pub(crate) fn start_editor_media_jobs(&mut self) {
+        if !self.editor_active() || self.session.is_none() {
+            return;
+        }
+        self.sync_audio();
+        self.request_media_art();
+        self.request_preview();
+        self.ensure_cutouts();
+        self.ensure_stabilizers();
+        self.ensure_voices();
+        self.ensure_regions();
+    }
+
+    /// Tears down the editor's GPU/preview surfaces, audio playback clips and
+    /// cheap-to-rebuild art caches while keeping the open `Session` intact.
+    pub(crate) fn teardown_editor_runtime(&mut self) {
+        self.pause();
+        self.preview_full = false;
+        self.source = None;
+        self.audition = None;
+        self.gesture = Gesture::None;
+        self.picking = None;
+        self.host.cutouts.cancel();
+        self.host.stabilizers.cancel();
+        self.host.enhancers.cancel();
+        self.cutout_jobs.clear();
+        self.stabilize_jobs.clear();
+        self.enhance_jobs.clear();
+        self.enhance_preview = None;
+        self.enhance_previewing = None;
+        self.cancel_voices();
+        self.region_job = None;
+        crate::host::next_project_epoch();
+        self.forget_art();
+        self.art_stamp = None;
+        self.proxied.clear();
+        self.flat = None;
+        self.title_blocks.clear();
+        self.handle(crate::panes::Msg::Monitor(
+            crate::panes::monitor::MonitorMsg::Closed,
+        ));
+        self.host.monitor.clear();
+        self.host
+            .playback
+            .set_clips(std::path::PathBuf::new(), Vec::new());
+    }
+
+    /// Switches between chat-first light mode (`editor == false`) and the full
+    /// manual editor (`editor == true`) for this session.
+    pub fn set_editor_mode(&mut self, editor: bool) {
+        if self.meters.phone || editor == self.editor.active {
+            return;
+        }
+        if editor {
+            let (warm, cards) = self.editor.activate();
+            if warm {
+                self.host.monitor.warm_shaders();
+            }
+            if cards {
+                self.plan_cards();
+            }
+            self.art_stamp = None;
+            self.start_editor_media_jobs();
+            log::info!("ui: switched to editor mode");
+        } else {
+            self.editor.deactivate();
+            self.teardown_editor_runtime();
+            if self.session.is_some() {
+                self.handle(crate::panes::Msg::Assistant(
+                    crate::panes::assistant::AssistantMsg::Open,
+                ));
+            }
+            log::info!("ui: switched to chat mode");
+        }
+    }
+
     // ── projects ──
 
     /// Opens a project as the session and leaves the launch screen, or
@@ -195,13 +285,7 @@ impl Studio {
                 self.audition = None;
                 self.revision += 1;
                 self.flat = None;
-                self.sync_audio();
-                self.request_media_art();
-                self.request_preview();
-                self.ensure_cutouts();
-                self.ensure_stabilizers();
-                self.ensure_voices();
-                self.ensure_regions();
+                self.start_editor_media_jobs();
 
                 // Effects this build no longer has, named once as the project
                 // opens: their links stay in the clips, marked not installed.
@@ -846,4 +930,33 @@ pub(super) fn unread_count(unread: concat_project::UnreadSummary) -> String {
     .flatten()
     .collect();
     what.join(", ")
+}
+
+#[cfg(test)]
+mod editor_runtime_tests {
+    use super::EditorRuntime;
+
+    #[test]
+    fn chat_mode_skips_preview_and_media_jobs_on_open() {
+        let rt = EditorRuntime::new(false, false);
+        assert!(!rt.active);
+        assert!(!rt.should_start_media_jobs());
+        assert!(!rt.shaders_warmed);
+        assert!(!rt.cards_planned);
+    }
+
+    #[test]
+    fn switching_to_editor_warms_once_and_back_to_chat_disables_jobs() {
+        let mut rt = EditorRuntime::new(false, false);
+        assert_eq!(rt.activate(), (true, true));
+        assert!(rt.should_start_media_jobs());
+        rt.cards_planned = true;
+
+        rt.deactivate();
+        assert!(!rt.should_start_media_jobs());
+
+        // Second activation does not re-warm shaders or re-plan cards.
+        assert_eq!(rt.activate(), (false, false));
+        assert!(rt.should_start_media_jobs());
+    }
 }

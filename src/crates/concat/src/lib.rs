@@ -398,11 +398,14 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // The interface scale: a percent of the display's own, applied once
     // the window is up and kept through moves between monitors; see
     // `platform::apply_ui_scale`. https://github.com/jub0t/Concat/issues/320
+    let mut start_in_editor = platform::phone();
     if let Ok(dirs) = concat_host::AppDirs::locate() {
-        let percent = prefs::Preferences::load(&dirs)
+        let remembered = prefs::Preferences::load(&dirs);
+        let percent = remembered
             .ui_scale
             .filter(|percent| prefs::UI_SCALES.contains(percent));
         platform::set_ui_scale(percent);
+        start_in_editor |= remembered.starts_in_editor();
     }
 
     // Not for a smoke run: it exits through `leave`, past the mark's drop,
@@ -513,7 +516,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         },
     )?;
 
-    let host = match Host::start(gpu) {
+    let host = match Host::start(gpu, start_in_editor) {
         Ok(host) => host,
         Err(error) => {
             log::error!("start: the engine could not start: {error}; the window does not open");
@@ -540,6 +543,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // frame. One that will not load is skipped, and its reason is the
     // first thing the window says.
     let mut studio = Studio::new(host);
+    studio.editor.shaders_warmed = start_in_editor;
     studio.set_phone(phone);
     if safe {
         studio.notify(&i18n::t("start.safeMode"), false);
@@ -2666,6 +2670,24 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     app.on_settings_remember_layout_changed(on_window!(|state, on: bool| {
         state.handle(Msg::Settings(SettingsMsg::RememberLayoutChanged(on)));
     }));
+    app.on_settings_open_editor_on_start_changed(on_window!(|state, on: bool| {
+        state.handle(Msg::Settings(SettingsMsg::OpenEditorOnStartChanged(on)));
+    }));
+    app.on_toggle_chat_mode(|| {
+        Shell::with(|shell, app| {
+            let to_editor = {
+                let mut state = shell.studio.borrow_mut();
+                let to_editor = state.chat_mode();
+                state.set_editor_mode(to_editor);
+                to_editor
+            };
+            shell.studio.borrow_mut().refresh_art();
+            shell.studio.borrow().publish(&app, &shell.models);
+            if to_editor {
+                app.invoke_blur();
+            }
+        });
+    });
     app.on_settings_gpu_changed(on_window!(|state, on: bool| {
         state.handle(Msg::Settings(SettingsMsg::GpuChanged(on)));
     }));

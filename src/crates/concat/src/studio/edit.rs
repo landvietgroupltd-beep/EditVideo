@@ -803,7 +803,7 @@ impl Studio {
     /// Not while a library file has the speakers: the timeline's sound is
     /// handed back when it lets them go.
     pub(crate) fn sync_audio(&mut self) {
-        if self.source.is_some() {
+        if !self.editor_active() || self.source.is_some() {
             return;
         }
         let Some(session) = self.session.as_ref() else {

@@ -108,7 +108,7 @@ impl Host {
     /// keeps trying on its own thread and says so through a toast. `gpu` is
     /// the window's device; with it the monitor composites where the window
     /// draws.
-    pub fn start(gpu: Option<Gpu>) -> Result<Host, String> {
+    pub fn start(gpu: Option<Gpu>, warm_shaders: bool) -> Result<Host, String> {
         let dirs = AppDirs::locate()?;
         let _ = std::fs::create_dir_all(&dirs.config);
         let host = Host {
@@ -138,9 +138,11 @@ impl Host {
             assistant_server: None,
             assistant_lease: concat_api::live::Lease::new(),
         };
-        // Every effect's pipeline, compiled while the window opens rather
-        // than at the first frame each effect draws.
-        host.monitor.warm_shaders();
+        // Every effect's pipeline, compiled while the window opens when the
+        // manual editor is up, or lazily the first time the editor opens.
+        if warm_shaders {
+            host.monitor.warm_shaders();
+        }
         Ok(host)
     }
 }

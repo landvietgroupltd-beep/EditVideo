@@ -52,7 +52,7 @@ impl Studio {
     /// is splitting already. One at a time: the engine spreads one file
     /// over the cores itself.
     pub fn ensure_voices(&mut self) {
-        if !self.voice_jobs.is_empty() {
+        if !self.editor_active() || !self.voice_jobs.is_empty() {
             return;
         }
         let mut next = None;

@@ -55,9 +55,13 @@ impl Studio {
         editor.set_keys_delete_right(hint("delete-right").into());
         editor.set_keys_pan(hint("pan").into());
         editor.set_keys_preview_axis(hint("preview-axis").into());
-        self.publish_lanes(app, models);
+        if self.editor_active() {
+            self.publish_lanes(app, models);
+        }
         self.publish_chrome(app, models);
-        self.publish_dock(app, models);
+        if self.editor_active() {
+            self.publish_dock(app, models);
+        }
         self.publish_assistant(app, models);
     }
 
@@ -163,6 +167,9 @@ impl Studio {
         }
         self.lanes.centred = phone;
         self.meters.phone = phone;
+        if phone {
+            self.editor.active = true;
+        }
         let playhead = self.playhead;
         self.lanes.recentre(playhead);
     }

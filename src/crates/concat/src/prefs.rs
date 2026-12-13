@@ -78,10 +78,24 @@ pub struct SavedLayout {
     pub maximized: bool,
 }
 
+/// How the window opens a project: in the light chat-first layout (batch tabs
+/// and the Claude assistant, with the editor uninstantiated) or straight into
+/// the full manual timeline editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiMode {
+    #[default]
+    Chat,
+    Editor,
+}
+
 /// Remembered preferences.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Preferences {
+    /// Whether the window starts in the light chat-first layout (`chat`, the
+    /// default) or straight in the full timeline editor (`editor`).
+    pub ui_mode: UiMode,
     /// The dark theme. `None` is the app's default, which is dark.
     pub dark: Option<bool>,
     /// The parent folder of the last project created successfully.
@@ -543,6 +557,11 @@ impl Preferences {
     /// Whether a launch opens on the last session's layout.
     pub fn remembers_layout(&self) -> bool {
         self.remember_layout.unwrap_or(true)
+    }
+
+    /// Whether the window starts directly in the full manual editor.
+    pub fn starts_in_editor(&self) -> bool {
+        self.ui_mode == UiMode::Editor
     }
 
     /// Sets the magnetic timeline by the person's choice.
@@ -1566,6 +1585,31 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
             .count();
         assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(dirs.config.parent().expect("a root"));
+    }
+
+    #[test]
+    fn ui_mode_defaults_to_chat_and_roundtrips() {
+        let dirs = scratch("settings-ui-mode");
+        // Missing file and old file without uiMode both default to Chat.
+        assert_eq!(Preferences::load(&dirs).ui_mode, UiMode::Chat);
+        assert!(!Preferences::load(&dirs).starts_in_editor());
+        std::fs::write(dirs.config.join(FILE), br#"{"dark": true}"#).expect("written");
+        let mut prefs = Preferences::load(&dirs);
+        assert_eq!(prefs.ui_mode, UiMode::Chat);
+
+        prefs.ui_mode = UiMode::Editor;
+        prefs.save(&dirs);
+        assert_eq!(on_disk(&dirs)["uiMode"], "editor");
+        let loaded = Preferences::load(&dirs);
+        assert_eq!(loaded.ui_mode, UiMode::Editor);
+        assert!(loaded.starts_in_editor());
+
+        let mut back = loaded;
+        back.ui_mode = UiMode::Chat;
+        back.save(&dirs);
+        assert_eq!(on_disk(&dirs)["uiMode"], "chat");
+        assert_eq!(Preferences::load(&dirs).ui_mode, UiMode::Chat);
         let _ = std::fs::remove_dir_all(dirs.config.parent().expect("a root"));
     }
 }

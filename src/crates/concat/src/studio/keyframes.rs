@@ -1673,7 +1673,7 @@ impl Studio {
     /// yet, unless one is being read. Called after every change, and by
     /// the finished job for whatever is next.
     pub fn ensure_regions(&mut self) {
-        if self.region_job.is_some() || self.host.brushes.is_busy() {
+        if !self.editor_active() || self.region_job.is_some() || self.host.brushes.is_busy() {
             return;
         }
         let Some(session) = self.session.as_ref() else {
@@ -1809,7 +1809,7 @@ impl Studio {
                 .collect(),
             favourites: starred.clone(),
         };
-        if self.shelf_stamp.borrow().as_ref() != Some(&stamp) {
+        if self.editor_active() && self.shelf_stamp.borrow().as_ref() != Some(&stamp) {
             // The looks made from tables are the Adjustments page's, not
             // the Filters page's.
             let (groups, entries) = shelves(
@@ -1898,6 +1898,7 @@ impl Studio {
         );
 
         app.set_on_start(self.on_start);
+        app.set_chat_mode(self.chat_mode());
         app.set_project_name(self.project_name.as_str().into());
         self.publish_status(app);
         set_changed(app.get_start(), self.start.data(), same_start, |data| {
@@ -2206,7 +2207,7 @@ impl Studio {
             self.prefs.scrub_copies(),
         );
         if self.art_stamp == Some(stamp) {
-            if !self.on_start {
+            if !self.on_start && self.editor_active() {
                 self.request_window_art();
             }
             return;
@@ -2214,7 +2215,7 @@ impl Studio {
         self.art_stamp = Some(stamp);
         if self.on_start {
             self.request_posters();
-        } else {
+        } else if self.editor_active() {
             self.assign_media_rows();
             self.request_media_art();
         }

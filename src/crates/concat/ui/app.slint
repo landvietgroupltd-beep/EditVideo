@@ -53,7 +53,7 @@ import {
 import { ConfirmData, ConfirmDialog } from "dialogs/confirm.slint";
 import { CaptionsDialog, CaptionsSheetData } from "dialogs/captions.slint";
 import { Speech, SpeechDialog, SpeechSheetData } from "dialogs/speech.slint";
-import { Assistant, AssistantData, AssistantItemData } from "workspace/assistant-pane.slint";
+import { Assistant, AssistantData, AssistantItemData, AssistantPane } from "workspace/assistant-pane.slint";
 import { NewVoiceData, NewVoiceDialog } from "dialogs/new-voice.slint";
 import { AvatarData } from "primitives/avatar.slint";
 import { VoiceoverData, VoiceoverPanel } from "dialogs/voiceover.slint";
@@ -340,6 +340,9 @@ export component App inherits Window {
     /// strip, no dock - and the launch screen carries its own verbs, as it
     /// does whenever it is narrow. Set once from Rust; see platform::phone.
     in property <bool> phone;
+    /// Light chat-first mode: Workspace is not instantiated until asked for.
+    in property <bool> chat-mode;
+    callback toggle-chat-mode();
     /// A sheet with pages of its own is the whole window, inside its safe
     /// area, on a phone and in any window too narrow for it to float as a
     /// card with room around it.
@@ -437,6 +440,7 @@ export component App inherits Window {
     callback settings-click-moves-playhead-changed(on: bool);
     callback settings-proxies-changed(on: bool);
     callback settings-remember-layout-changed(on: bool);
+    callback settings-open-editor-on-start-changed(on: bool);
     callback settings-gpu-changed(on: bool);
     callback settings-magnetic-changed(on: bool);
     callback settings-download-source-changed(index: int);
@@ -801,10 +805,12 @@ export component App inherits Window {
                 // waits for it, as the sheet's own × does.
                 can-close: root.export.phase != ExportPhase.running;
                 maximized: root.window-maximized;
+                chat-mode: root.chat-mode;
                 begin-drag => { root.titlebar-begin-drag(); }
                 toggle-maximize => { root.titlebar-toggle-maximize(); }
                 minimize => { root.titlebar-minimize(); }
                 close => { root.titlebar-close(); }
+                toggle-chat-mode => { root.toggle-chat-mode(); }
                 open-settings => { root.open-settings(); }
                 open-assistant => { root.app-menu-selected("assistant"); }
                 add-pane(kind) => { Editor.dock-add(kind); }
@@ -826,7 +832,9 @@ export component App inherits Window {
             if !root.phone && root.batch-panel.strip && !Editor.preview-full: BatchDoneStrip {
                 data: root.batch-panel;
                 review: root.batch-review;
+                chat-mode: root.chat-mode;
                 open-folder(id) => { root.batch-open-folder(id); }
+                edit-manually => { root.toggle-chat-mode(); }
             }
 
             // A tab still being made stands in for the editor while chosen.
@@ -869,11 +877,26 @@ export component App inherits Window {
                 link(name) => { root.start-link(name); }
             }
 
+            // Chat-first light mode: the Claude assistant fills the main area,
+            // and the heavy editor Workspace is not instantiated at all.
+            if !root.on-start && !root.phone && !root.batch-panel.shown && root.chat-mode: Rectangle {
+                vertical-stretch: 1;
+                background: Theme.page;
+
+                AssistantPane {
+                    x: Math.max(8px, (parent.width - self.width) / 2);
+                    y: 8px;
+                    width: Math.min(920px, Math.max(0px, parent.width - 16px));
+                    height: Math.max(0px, parent.height - 16px);
+                    standalone: true;
+                }
+            }
+
             // Everything the workspace shows now reads the Editor global, so
             // nothing is passed to it: it is a box with four seats in it, and
             // the views inside those seats reach the state directly. See
             // editor.slint.
-            if !root.on-start && !root.phone && !root.batch-panel.shown: Workspace {
+            if !root.on-start && !root.phone && !root.batch-panel.shown && !root.chat-mode: Workspace {
                 vertical-stretch: 1;
             }
 
@@ -895,7 +918,7 @@ export component App inherits Window {
     // The voiceover panel floats over the editor and under every sheet:
     // it has no scrim, so the work beside it carries on, and a sheet put up
     // while it is open - Export, Settings - covers it like the rest.
-    if !root.on-start: VoiceoverPanel {
+    if !root.on-start && !root.chat-mode: VoiceoverPanel {
         x: 0;
         y: 0;
         width: root.width;
@@ -1103,6 +1126,7 @@ export component App inherits Window {
         click-moves-playhead-changed(on) => { root.settings-click-moves-playhead-changed(on); }
         proxies-changed(on) => { root.settings-proxies-changed(on); }
         remember-layout-changed(on) => { root.settings-remember-layout-changed(on); }
+        open-editor-on-start-changed(on) => { root.settings-open-editor-on-start-changed(on); }
         gpu-changed(on) => { root.settings-gpu-changed(on); }
         magnetic-changed(on) => { root.settings-magnetic-changed(on); }
         download-source-changed(index) => { root.settings-download-source-changed(index); }

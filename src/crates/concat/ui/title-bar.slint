@@ -147,11 +147,15 @@ export component TitleBar inherits Rectangle {
     /// The window is maximised, so the middle button restores rather than
     /// maximises and shows the two-squares glyph.
     in property <bool> maximized;
+    /// Light chat-first mode: the manual editor Workspace is not instantiated.
+    in property <bool> chat-mode;
 
     callback begin-drag();
     callback toggle-maximize();
     callback minimize();
     callback close();
+    /// Switch between chat-first mode and the manual timeline editor.
+    callback toggle-chat-mode();
     /// A menu was asked for: which one, and where its label sits in the strip,
     /// so the sheet can hang off it.
     callback menu-opened(index: int, at-x: length, keyboard: bool);
@@ -274,7 +278,7 @@ export component TitleBar inherits Rectangle {
         // it through. A seat's own corner button changes or closes that seat;
         // this is the only place a seat can be brought into existence, which
         // is why it lives on the window and not in a pane.
-        if !root.minimal && !root.covered: VerticalLayout {
+        if !root.minimal && !root.covered && !root.chat-mode: VerticalLayout {
             alignment: center;
             AddPaneButton {
                 added(kind) => { root.add-pane(kind); }
@@ -283,12 +287,50 @@ export component TitleBar inherits Rectangle {
 
         // The Claude assistant, a press away: a pane of the dock like any
         // other, and the one most often asked for by name.
-        if !root.minimal && !root.covered: VerticalLayout {
+        if !root.minimal && !root.covered && !root.chat-mode: VerticalLayout {
             alignment: center;
             HeaderIconButton {
                 glyph: Glyph.sparkle;
                 tip: I18n.t("assistant.title");
                 clicked => { root.open-assistant(); }
+            }
+        }
+
+        // Mode switch between chat-first light mode and the manual editor.
+        if !root.minimal && !root.covered: VerticalLayout {
+            alignment: center;
+            padding-right: 4px;
+
+            mode-button := Rectangle {
+                width: mode-label.width + mode-icon.width + 22px;
+                height: 24px;
+                border-radius: Theme.r-sm;
+                background: mode-touch.has-hover ? Theme.field-hover : Theme.field;
+                border-width: 1px;
+                border-color: Theme.line-strong;
+
+                animate background { duration: 100ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+                mode-icon := Icon {
+                    x: 8px;
+                    y: (parent.height - self.height) / 2;
+                    glyph: root.chat-mode ? Glyph.film : Glyph.sparkle;
+                    size: 12px;
+                    tint: mode-touch.has-hover ? Theme.fg : Theme.fg-muted;
+                }
+
+                mode-label := Text {
+                    x: mode-icon.x + mode-icon.width + 5px;
+                    y: (parent.height - self.height) / 2;
+                    text: root.chat-mode ? I18n.t("titleBar.editManually") : I18n.t("titleBar.backToChat");
+                    color: mode-touch.has-hover ? Theme.fg : Theme.fg-muted;
+                    font-size: Theme.fs;
+                }
+
+                mode-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-chat-mode(); }
+                }
             }
         }
 

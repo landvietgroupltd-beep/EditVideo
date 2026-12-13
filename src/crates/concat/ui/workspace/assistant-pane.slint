@@ -296,6 +296,8 @@ component ChatRow inherits VerticalLayout {
 export component AssistantPane inherits Pane {
     in property <int> pane-seat;
     in property <bool> pane-removable;
+    /// True when shown as the main chat-first area outside the dock.
+    in property <bool> standalone: false;
     callback pane-picked(kind: PaneKind);
     callback pane-removed();
 
@@ -332,7 +334,7 @@ export component AssistantPane inherits Pane {
             }
         }
 
-        VerticalLayout {
+        if !root.standalone: VerticalLayout {
             alignment: center;
             PaneSwitcher {
                 kind: PaneKind.assistant;

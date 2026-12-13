@@ -17,7 +17,11 @@ impl Studio {
     /// the missing ones on a thread of their own, on a compositor sharing
     /// the monitor's device - or, while a round is drawing already, asks
     /// for another when it ends.
-    fn plan_cards(&mut self) {
+    pub(super) fn plan_cards(&mut self) {
+        if !self.editor_active() {
+            return;
+        }
+        self.editor.cards_planned = true;
         let dir = Self::cards_dir(&self.host.dirs);
         let cards = concat_host::cards::cards(Catalogue::builtin(), &dir);
         concat_host::cards::prune(&dir, &cards);

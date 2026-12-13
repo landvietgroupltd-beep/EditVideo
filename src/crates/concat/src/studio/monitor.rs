@@ -15,6 +15,9 @@ impl Studio {
     /// Asks the monitor for the frame at the playhead; see
     /// `MonitorPane`.
     pub fn request_preview(&mut self) {
+        if !self.editor_active() {
+            return;
+        }
         self.handle(crate::panes::Msg::Monitor(
             crate::panes::monitor::MonitorMsg::Request,
         ));

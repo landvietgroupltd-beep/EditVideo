@@ -196,6 +196,7 @@ fn make(
     )
     .unwrap_or_else(|error| fail(&format!("making the project failed: {error}")));
     let path = info.path.clone();
+    studio.set_editor_mode(true);
     if let Err(error) = studio.open_project(info) {
         fail(&format!("opening the project failed: {error}"));
     }

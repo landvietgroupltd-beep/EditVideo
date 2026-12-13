@@ -114,6 +114,8 @@ export struct SettingsData {
     /// a launch opens with the panels and the window where the last
     /// session left them
     remember-layout: bool,
+    /// start straight in the full timeline editor instead of light chat mode
+    open-editor-on-start: bool,
     /// there is a dock to remember: a desk, not a phone
     layout-switchable: bool,
     /// the window and the compositor draw on the GPU, not in software
@@ -741,6 +743,7 @@ export component SettingsDialog inherits Sheet {
     callback click-moves-playhead-changed(on: bool);
     callback proxies-changed(on: bool);
     callback remember-layout-changed(on: bool);
+    callback open-editor-on-start-changed(on: bool);
     callback gpu-changed(on: bool);
     callback magnetic-changed(on: bool);
     callback download-source-changed(index: int);
@@ -1201,6 +1204,16 @@ export component SettingsDialog inherits Sheet {
                     choice: Theme.ui-scale;
                     open: false;
                     chose(index) => { root.scale-changed(index); }
+                }
+
+                if !root.phone: DialogSection {
+                    ruled: false;
+                    title: I18n.t("settings.openEditorOnStart");
+                    hint: I18n.t("settings.openEditorOnStartHint");
+                    switchable: true;
+                    on: root.data.open-editor-on-start;
+                    open: false;
+                    switched(on) => { root.open-editor-on-start-changed(on); }
                 }
 
                 DialogSection {

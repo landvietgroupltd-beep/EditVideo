@@ -459,8 +459,10 @@ export component BatchTabPanel inherits Rectangle {
 export component BatchDoneStrip inherits Rectangle {
     in property <BatchPanelData> data;
     in property <[string]> review;
+    in property <bool> chat-mode;
 
     callback open-folder(id: string);
+    callback edit-manually();
 
     height: lines.preferred-height;
     background: Theme.panel;
@@ -536,6 +538,12 @@ export component BatchDoneStrip inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 CopyChip { text: root.data.caption; }
+            }
+
+            if root.chat-mode: Button {
+                label: I18n.t("titleBar.editManually");
+                glyph: Glyph.film;
+                clicked => { root.edit-manually(); }
             }
         }
 

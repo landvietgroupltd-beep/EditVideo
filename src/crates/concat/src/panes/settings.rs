@@ -69,6 +69,9 @@ pub enum SettingsMsg {
     /// The remember-layout switch: whether a launch opens on the last
     /// session's panels and window size.
     RememberLayoutChanged(bool),
+    /// Whether a launch starts straight in the full timeline editor instead
+    /// of the light chat-first mode.
+    OpenEditorOnStartChanged(bool),
     /// The GPU switch: on, the window and the compositor draw on the GPU;
     /// off, in software. Read at the next launch.
     GpuChanged(bool),
@@ -506,6 +509,15 @@ impl SettingsPane {
                     studio.prefs.layout = None;
                     studio.prefs.save(&studio.host.dirs);
                 }
+            }
+            SettingsMsg::OpenEditorOnStartChanged(on) => {
+                log::info!("settings: Open editor on startup {}", on_off(on));
+                studio.prefs.ui_mode = if on {
+                    crate::prefs::UiMode::Editor
+                } else {
+                    crate::prefs::UiMode::Chat
+                };
+                studio.prefs.save(&studio.host.dirs);
             }
             SettingsMsg::GpuChanged(on) => {
                 log::info!(
@@ -1413,6 +1425,7 @@ impl SettingsPane {
             click_moves_playhead: studio.prefs.click_moves_playhead(),
             proxies: studio.prefs.scrub_copies(),
             remember_layout: studio.prefs.remembers_layout(),
+            open_editor_on_start: studio.prefs.starts_in_editor(),
             layout_switchable: !crate::platform::phone(),
             gpu: !studio.prefs.draws_in_software(),
             gpu_switchable: cfg!(any(windows, target_os = "linux", target_os = "macos")),

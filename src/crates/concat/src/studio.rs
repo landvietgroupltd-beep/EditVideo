@@ -1076,10 +1076,56 @@ pub fn set_changed<T>(held: T, next: T, same: fn(&T, &T) -> bool, set: impl FnOn
 /// clip it was made for, so a small trim after does not run off the copy.
 const ENHANCE_MARGIN: f64 = 1.0;
 
+/// Whether the manual editor's heavy runtime (Workspace, GPU preview
+/// compositor, shaders, effect cards, media art/proxy/waveform/filmstrip
+/// workers) is active for this sitting. Starts off in chat-first mode and
+/// turns on lazily when the person asks for the editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditorRuntime {
+    /// The manual editor is currently up (false = light chat-first mode).
+    pub active: bool,
+    /// GPU effect shaders have been warmed once this run.
+    pub shaders_warmed: bool,
+    /// Effect catalogue cards have been planned once this run.
+    pub cards_planned: bool,
+}
+
+impl EditorRuntime {
+    pub fn new(active: bool, shaders_warmed: bool) -> Self {
+        Self {
+            active,
+            shaders_warmed,
+            cards_planned: false,
+        }
+    }
+
+    /// Whether the session open path should start preview rendering and media
+    /// art/proxy/analysis workers.
+    pub fn should_start_media_jobs(self) -> bool {
+        self.active
+    }
+
+    /// Activates editor mode and returns `(need_warm_shaders, need_plan_cards)`.
+    pub fn activate(&mut self) -> (bool, bool) {
+        self.active = true;
+        let warm = !self.shaders_warmed;
+        let cards = !self.cards_planned;
+        self.shaders_warmed = true;
+        (warm, cards)
+    }
+
+    /// Leaves editor mode back to chat-first mode.
+    pub fn deactivate(&mut self) {
+        self.active = false;
+    }
+}
+
 /// The window's state. See the module docs for what is whose.
 pub struct Studio {
     pub host: Host,
     pub prefs: Preferences,
+    /// Whether the manual editor runtime is active, or put away in light chat mode.
+    pub editor: EditorRuntime,
     /// What each effect library is showing, indexed the way `SHELF_KINDS`
     /// is: 0 filters, 1 effects, 2 audio.
     pub library: [LibraryView; 4],
@@ -3259,8 +3305,10 @@ impl Studio {
         let languages = i18n::languages(&host.dirs);
         let recents = projects::recents(&host.dirs.config);
         let text_presets = presets::all(&host.dirs);
+        let start_in_editor = prefs.starts_in_editor();
         let mut studio = Self {
             prefs,
+            editor: EditorRuntime::new(start_in_editor, false),
             library: Default::default(),
             session: None,
             echo: None,

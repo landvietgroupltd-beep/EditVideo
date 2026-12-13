@@ -6,7 +6,9 @@ PAO là trình dựng video tiếng Việt cho người làm video ngắn TikTok
 
 ## Trợ lý Claude trong app
 
-Bấm ⌘J để mở khung chat. Trợ lý chạy bằng Claude Code trên máy, dùng gói Claude anh đang có, không cần API key. Trợ lý sửa thẳng dự án đang mở. Mỗi lần nó sửa là một bước hoàn tác, nên bấm ⌘Z là quay lại được.
+Mặc định PAO mở ở **chế độ chat nhẹ**: khi mở dự án hoặc bấm vào một tab dựng hàng loạt đã xong, khung chat Trợ lý Claude nằm rộng ở giữa màn hình và trình chỉnh sửa dòng thời gian (xem trước, GPU, tạo ảnh mẫu) chưa khởi chạy để máy nhẹ nhất. Khi cần tự kéo cắt, bấm **Chỉnh sửa tay** trên thanh tiêu đề (hoặc trên dải kết quả tab) để mở trình chỉnh sửa đầy đủ; bấm **Về chế độ chat** để quay lại và giải phóng tài nguyên GPU/xem trước. Muốn PAO luôn mở thẳng trình chỉnh sửa như trước, bật **Mở trình chỉnh sửa khi khởi động** trong **Cài đặt › Giao diện**.
+
+Bấm ⌘J để mở khung chat trong trình chỉnh sửa. Trợ lý chạy bằng Claude Code trên máy, dùng gói Claude anh đang có, không cần API key. Trợ lý sửa thẳng dự án đang mở. Mỗi lần nó sửa là một bước hoàn tác, nên bấm ⌘Z là quay lại được.
 
 - **Đăng nhập, đăng xuất:** ngay trong khung chat, dưới dòng trạng thái, có dòng tài khoản cho biết đang đăng nhập bằng email nào, gói gì, kèm nút **Đăng xuất**, hoặc nút **Đăng nhập** khi chưa đăng nhập. Phần này cũng có trong Cài đặt › Tự động hóa, mục **Tài khoản Claude**. Bấm **Đăng nhập** là trang của Anthropic mở trong trình duyệt; anh đồng ý xong là PAO tự nhận. Nếu trang hiện mã thay vì tự quay lại, dán mã vào ô hiện ra bên dưới rồi bấm **Gửi mã**. Bấm **Đăng xuất** thì cuộc chat đang chạy dừng lại. Khi Trợ lý báo chưa đăng nhập, thẻ báo cũng có nút **Đăng nhập**; đăng nhập xong Trợ lý tự chạy lại. Luôn đăng nhập bằng gói Claude (Pro, Max), không dùng API key.
 - **Chọn model:** Sonnet, Opus, Haiku, Fable, mặc định theo gói Claude, hoặc gõ ID tuỳ ý.

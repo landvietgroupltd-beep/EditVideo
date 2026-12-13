@@ -966,11 +966,15 @@ impl Studio {
     pub(crate) fn assistant_project_changed(&mut self) {
         let docked = self.dock.contains(PaneKind::Assistant);
         self.assistant.docked = docked;
-        if docked {
+        let chat = self.chat_mode();
+        if docked || (chat && self.session.is_some()) {
             self.assistant.open = true;
         }
         if self.assistant.open {
             self.handle(Msg::Assistant(AssistantMsg::ProjectChanged));
+            if chat && self.session.is_some() {
+                focus_soon();
+            }
         }
     }
 

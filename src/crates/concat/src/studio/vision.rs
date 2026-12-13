@@ -18,7 +18,7 @@ impl Studio {
     /// that are not there, unless one is running. Called after every
     /// change; the finished job calls it again for whatever is next.
     pub fn ensure_cutouts(&mut self) {
-        if !self.cutout_jobs.is_empty() || self.host.cutouts.is_busy() {
+        if !self.editor_active() || !self.cutout_jobs.is_empty() || self.host.cutouts.is_busy() {
             return;
         }
         let Some(session) = self.session.as_ref() else {
@@ -118,7 +118,10 @@ impl Studio {
     /// measured, unless one is running. Called after every change; the
     /// finished job calls it again for whatever is next.
     pub fn ensure_stabilizers(&mut self) {
-        if !self.stabilize_jobs.is_empty() || self.host.stabilizers.is_busy() {
+        if !self.editor_active()
+            || !self.stabilize_jobs.is_empty()
+            || self.host.stabilizers.is_busy()
+        {
             return;
         }
         let Some(session) = self.session.as_ref() else {
