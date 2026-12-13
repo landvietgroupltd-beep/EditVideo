@@ -187,6 +187,17 @@ const PLATE_MIN: f64 = 0.25;
 /// ... and at most this many times it.
 const PLATE_MAX: f64 = 3.0;
 
+/// Where [`locate_box`] looks for the plate of `box_permille`, in
+/// per-mille, inside the frame: half the box's width either side of it and
+/// twice its height above and below.
+pub fn search_area(box_permille: [u16; 4]) -> [u16; 4] {
+    let [x, y, w, h] = box_permille.map(f64::from);
+    let edge = |v: f64| v.clamp(0.0, 1000.0).round() as u16;
+    let (x0, x1) = (edge(x - SEARCH_X * w), edge(x + w + SEARCH_X * w));
+    let (y0, y1) = (edge(y - SEARCH_Y * h), edge(y + h + SEARCH_Y * h));
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
 /// The plate behind a caption as the frame shows it, `[x, y, w, h]` in
 /// per-mille like `box_permille`: Gemini's boxes are often smaller than
 /// the plate or beside it, and a cover on Gemini's box leaves the plate's
@@ -208,17 +219,10 @@ pub fn locate_box(frame: &Frame, box_permille: [u16; 4], bg: [u8; 3]) -> Option<
     if bw <= 0.0 || bh <= 0.0 {
         return None;
     }
-    let pixel = |permille: f64, size: usize| {
-        ((permille.clamp(0.0, 1000.0) / 1000.0 * size as f64).round() as usize).min(size)
-    };
-    let (x0, x1) = (
-        pixel(x - SEARCH_X * bw, w),
-        pixel(x + bw + SEARCH_X * bw, w),
-    );
-    let (y0, y1) = (
-        pixel(y - SEARCH_Y * bh, h),
-        pixel(y + bh + SEARCH_Y * bh, h),
-    );
+    let pixel = |permille: u16, size: usize| (usize::from(permille) * size / 1000).min(size);
+    let [ax, ay, aw, ah] = search_area(box_permille);
+    let (x0, x1) = (pixel(ax, w), pixel(ax + aw, w));
+    let (y0, y1) = (pixel(ay, h), pixel(ay + ah, h));
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
@@ -486,6 +490,36 @@ mod tests {
         assert_eq!(locate_box(&frame, [132, 845, 736, 97], pink), None);
         // Nothing of the colour, nothing found.
         assert_eq!(locate_box(&frame, plate, [0, 0, 255]), None);
+    }
+
+    #[test]
+    fn locate_box_refuses_an_outline_and_the_wrong_size() {
+        let pink = [0x9d, 0x73, 0x72];
+        let gemini = [400, 500, 100, 50];
+        // A thin green outline fills under 40 % of its bounding box.
+        let mut frame = frame_with(240, 426, pink, None);
+        let (w, h) = (240usize, 426usize);
+        let (c0, c1, r0, r1) = (96usize, 119usize, 207usize, 240usize);
+        for row in r0..=r1 {
+            for col in c0..=c1 {
+                if row == r0 || row == r1 || col == c0 || col == c1 {
+                    let i = (row * w + col) * 3;
+                    frame.rgb[i..i + 3].copy_from_slice(&GREEN);
+                }
+            }
+        }
+        assert!(r1 < h);
+        assert_eq!(locate_box(&frame, gemini, GREEN), None);
+        // A solid plate over three times Gemini's box, inside the search.
+        let big = frame_with(240, 426, pink, Some(([360, 440, 180, 160], GREEN)));
+        assert_eq!(locate_box(&big, gemini, GREEN), None);
+        // A speck under a quarter of it.
+        let speck = frame_with(240, 426, pink, Some(([440, 515, 25, 12], GREEN)));
+        assert_eq!(locate_box(&speck, gemini, GREEN), None);
+        // The right size is found.
+        let right = frame_with(240, 426, pink, Some(([390, 490, 120, 70], GREEN)));
+        assert!(locate_box(&right, gemini, GREEN).is_some());
+        assert_eq!(search_area(gemini), [350, 400, 200, 250]);
     }
 
     #[test]
