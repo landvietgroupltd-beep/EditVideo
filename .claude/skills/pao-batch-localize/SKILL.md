@@ -48,7 +48,7 @@ Run each job in its own process. On Windows PowerShell, `PAO.exe` is a GUI-subsy
 ```powershell
 # Paths below are examples; substitute your PAO.exe and job.json paths.
 $p = Start-Process -FilePath "E:\PAO\PAO.exe" `
-    -ArgumentList '--batch-job', "<project_dir>\batch\job.json" `
+    -ArgumentList '--batch-job', "`"<project_dir>\batch\job.json`"" `
     -Wait -PassThru -NoNewWindow `
     -RedirectStandardOutput "<project_dir>\batch\stdout.jsonl"
 $p.ExitCode
