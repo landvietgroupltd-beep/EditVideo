@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::ai::{Ai, AiFile};
 use crate::analysis::{self, Analysis, ScreenText, TextKind};
 use crate::cover::{self, Cover};
+use crate::cover_fit;
 use crate::download::{self, DownloadError};
 use crate::edges;
 use crate::fit::{self, Decision, Slot};
@@ -110,6 +111,10 @@ const SCAN_WIDTH: u32 = 240;
 const SCAN_CACHE: usize = 240;
 /// Speeds tried before going straight to the fastest.
 const SPEED_TRIES: u32 = 2;
+/// Review note suffixes produced while placing covers.
+const GROW_NOTE: &str = "ô chữ đã nới cho vừa chữ mới";
+const NO_ROOM_NOTE: &str = "ô chữ không đủ chỗ để nới";
+const UNMEASURED_NOTE: &str = "không đo được cỡ chữ trong ô";
 
 /// Why a step did not finish.
 #[derive(Debug)]
@@ -195,18 +200,45 @@ fn run_steps(spec: &JobSpec, env: &mut Env, report: &mut dyn FnMut(Progress)) ->
             }
         }
     }
-    for step in [Step::Voice, Step::Build, Step::Verify] {
-        review.extend(job.kept_review(step));
-    }
-    // The build and the check both place the covers and say the same of
-    // one that had to grow.
-    let mut seen = std::collections::HashSet::new();
-    review.retain(|note| seen.insert(note.clone()));
+    let review = merge_reviews(
+        review,
+        job.kept_review(Step::Voice),
+        job.kept_review(Step::Build),
+        job.kept_review_file(Step::Verify),
+    );
     if review.is_empty() {
         JobState::Done
     } else {
         JobState::NeedsReview(review)
     }
+}
+
+fn is_grow_note(note: &str) -> bool {
+    note.ends_with(GROW_NOTE)
+}
+
+fn is_placement_note(note: &str) -> bool {
+    note.ends_with(GROW_NOTE) || note.ends_with(NO_ROOM_NOTE) || note.ends_with(UNMEASURED_NOTE)
+}
+
+/// Combines step review notes: when `verify` re-placed the covers, its
+/// placement notes supersede `build`'s; duplicate grow notes are dropped
+/// while distinct leftover (and other) notes are all kept.
+fn merge_reviews(
+    mut review: Vec<String>,
+    voice: Vec<String>,
+    mut build: Vec<String>,
+    verify: ReviewFile,
+) -> Vec<String> {
+    if verify.replaced_covers {
+        build.retain(|note| !is_placement_note(note));
+    }
+    review.extend(voice);
+    review.extend(build);
+    review.extend(verify.review);
+    let mut seen_grow = std::collections::HashSet::new();
+    review.retain(|note| !is_grow_note(note) || seen_grow.insert(note.clone()));
+    review
 }
 
 /// One run of one job.
@@ -243,6 +275,10 @@ struct PlacedLine {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ReviewFile {
     review: Vec<String>,
+    /// Whether `verify` re-placed the covers (so its placement notes
+    /// supersede `build`'s).
+    #[serde(default)]
+    replaced_covers: bool,
 }
 
 /// What `covers.json` holds: the covers on the timeline and their clips.
@@ -250,6 +286,10 @@ struct ReviewFile {
 struct CoverFile {
     covers: Vec<CoverEntry>,
     clips: Vec<String>,
+}
+
+fn default_caption_kind() -> TextKind {
+    TextKind::Caption
 }
 
 /// A [`Cover`] as stored.
@@ -262,6 +302,8 @@ struct CoverEntry {
     fg: String,
     text: String,
     text_original: String,
+    #[serde(default = "default_caption_kind")]
+    kind: TextKind,
 }
 
 impl From<&CoverEntry> for Cover {
@@ -347,6 +389,16 @@ impl Job<'_> {
         read.unwrap_or_else(|e| {
             log::warn!("no review list in {}: {e}", path.display());
             Vec::new()
+        })
+    }
+
+    /// The full [`ReviewFile`] a finished step kept; a file that cannot be
+    /// read is logged and counts as empty.
+    fn kept_review_file(&self, step: Step) -> ReviewFile {
+        let path = self.file(step.file());
+        read_json(&path).unwrap_or_else(|e| {
+            log::warn!("no review list in {}: {e}", path.display());
+            ReviewFile::default()
         })
     }
 
@@ -755,7 +807,13 @@ impl Job<'_> {
         review.extend(grown);
         save(&mut self.env.api, &project)?;
         write_json(&self.file("covers.json"), &CoverFile { covers, clips })?;
-        write_json(&self.file(Step::Build.file()), &ReviewFile { review })
+        write_json(
+            &self.file(Step::Build.file()),
+            &ReviewFile {
+                review,
+                replaced_covers: false,
+            },
+        )
     }
 
     /// Creates the project, or opens one a stopped build left and empties
@@ -833,8 +891,9 @@ impl Job<'_> {
         let draft = self.file("draft.mp4");
         let draft_height = even(f64::from(DRAFT_WIDTH) * f64::from(size.1) / f64::from(size.0));
         let mut review = Vec::new();
-        // What the last placing said of covers that had to grow.
+        // What the last placing said of covers that had to grow or had no room.
         let mut grown_notes = Vec::new();
+        let mut replaced_covers = false;
         for round in 0..=VERIFY_ROUNDS {
             if self.cancelled() {
                 return Err(Stop::Cancelled);
@@ -954,6 +1013,7 @@ impl Job<'_> {
                 },
             )?;
             (kept.clips, grown_notes) = place_covers(api, &project, &kept.covers, size)?;
+            replaced_covers = true;
             save(api, &project)?;
             write_json(&covers_path, &kept)?;
             log::info!(
@@ -963,7 +1023,13 @@ impl Job<'_> {
         }
         let _ = std::fs::remove_file(&draft);
         review.extend(grown_notes);
-        write_json(&self.file(Step::Verify.file()), &ReviewFile { review })
+        write_json(
+            &self.file(Step::Verify.file()),
+            &ReviewFile {
+                review,
+                replaced_covers,
+            },
+        )
     }
 
     /// Starts an export and waits for it, reporting its progress under
@@ -1471,6 +1537,7 @@ fn entry_of(t: &ScreenText, start: f64, end: f64, text: String) -> CoverEntry {
         fg,
         text,
         text_original: t.text_original.clone(),
+        kind: t.kind,
     }
 }
 
@@ -1497,44 +1564,72 @@ const PLATFORMS: &[&str] = &[
     "reels",
 ];
 
-/// Whether `t` is a platform's watermark or logo: words that are a
-/// platform's name, or a graphic of a few words that holds one (a handle
-/// beside the logo). A caption that only mentions an app is not one.
-fn is_platform_mark(t: &ScreenText) -> bool {
-    let words = t.text_original.trim().to_lowercase();
+/// Whole word/token pieces of `text`, split on anything other than letters,
+/// digits and underscores.
+fn platform_tokens(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Whether `text_original` of `kind` is a platform's watermark or logo:
+/// words that are a platform's name, or a graphic of a few words that holds
+/// one as whole tokens (a handle beside the logo). A caption that only
+/// mentions an app is not one.
+fn is_platform_mark_parts(text_original: &str, kind: TextKind) -> bool {
+    let words = text_original.trim().to_lowercase();
     let words = words.trim_matches(|c: char| !c.is_alphanumeric());
     if PLATFORMS.contains(&words) {
         return true;
     }
-    t.kind == TextKind::Graphic
-        && words.split_whitespace().count() <= 3
-        && PLATFORMS.iter().any(|name| words.contains(name))
+    if kind != TextKind::Graphic || words.split_whitespace().count() > 3 {
+        return false;
+    }
+    let tokens = platform_tokens(words);
+    PLATFORMS.iter().any(|name| {
+        let wanted = platform_tokens(name);
+        !wanted.is_empty() && tokens.windows(wanted.len()).any(|w| w == wanted)
+    })
 }
 
-/// How long apart, in seconds, two finds of one text may be and still be
-/// the same text moving.
-const MOVE_GAP: f64 = 1.0;
-/// Pieces of one moving text starting this close, in seconds, are one
-/// place: their boxes join.
+/// Whether `t` is a platform's watermark or logo; see
+/// [`is_platform_mark_parts`].
+fn is_platform_mark(t: &ScreenText) -> bool {
+    is_platform_mark_parts(&t.text_original, t.kind)
+}
+
+/// Pieces of one moving mark starting this close, in seconds, are
+/// simultaneous and never unioned into a static box.
 const MOVE_SAME_START: f64 = 0.07;
 
-/// Joins the cover at `added`, one the check just added, with the covers
-/// of the same words found near it within [`MOVE_GAP`]: a moving text the
-/// check saw in several places. Their pieces are chained in time, each
-/// ending where the next starts (pieces starting together joined into one
-/// box), so [`cover::merge_moving`] makes them one moving cover. The
-/// pieces go to the end of `covers`.
+/// Whether `c` is a platform mark or graphic eligible to join across
+/// verify sightings.
+fn is_joinable_mark(c: &CoverEntry) -> bool {
+    c.kind == TextKind::Graphic || is_platform_mark_parts(&c.text_original, c.kind)
+}
+
+/// Joins the cover at `added`, one the check just added, with nearby
+/// touching or overlapping covers of the same platform mark or graphic: a
+/// moving mark the check saw in several places. Centres must lie within the
+/// larger box's own width and height, same-start pieces at different places
+/// are never unioned, and time gaps are never bridged (each piece keeps its
+/// own end, trimmed only where an overlapping next piece starts, so
+/// [`cover::merge_moving`] keys every sampled position).
 fn join_added(covers: &mut Vec<CoverEntry>, added: usize) {
+    if !is_joinable_mark(&covers[added]) {
+        return;
+    }
     let same = |c: &CoverEntry| c.text_original.trim().to_lowercase();
     let near = |a: &CoverEntry, b: &CoverEntry| {
         let [ax, ay, aw, ah] = a.box_permille.map(f64::from);
         let [bx, by, bw, bh] = b.box_permille.map(f64::from);
-        let reach = 2.0 * aw.max(ah).max(bw).max(bh);
-        same(a) == same(b)
-            && b.start - a.end <= MOVE_GAP
-            && a.start - b.end <= MOVE_GAP
-            && ((ax + aw / 2.0) - (bx + bw / 2.0)).abs() <= reach
-            && ((ay + ah / 2.0) - (by + bh / 2.0)).abs() <= reach
+        is_joinable_mark(a)
+            && is_joinable_mark(b)
+            && same(a) == same(b)
+            && b.start <= a.end + cover::TOUCH
+            && a.start <= b.end + cover::TOUCH
+            && ((ax + aw / 2.0) - (bx + bw / 2.0)).abs() <= aw.max(bw)
+            && ((ay + ah / 2.0) - (by + bh / 2.0)).abs() <= ah.max(bh)
     };
     let mut group = vec![added];
     let mut cursor = 0;
@@ -1553,26 +1648,82 @@ fn join_added(covers: &mut Vec<CoverEntry>, added: usize) {
     }
     let mut pieces: Vec<CoverEntry> = group.iter().rev().map(|&i| covers.remove(i)).collect();
     pieces.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
-    let end = pieces.iter().map(|p| p.end).fold(f64::MIN, f64::max);
     let mut chained: Vec<CoverEntry> = Vec::new();
+    let mut separate: Vec<CoverEntry> = Vec::new();
+    let mut tail: Option<CoverEntry> = None;
     for piece in pieces {
-        match chained.last_mut() {
-            Some(last) if piece.start - last.start <= MOVE_SAME_START => {
-                last.box_permille = union(last.box_permille, piece.box_permille);
+        // If an earlier longer piece's remaining tail fills the span up to
+        // `piece.start`, emit that tail without ever extending past its own end.
+        if let Some(last) = chained.last()
+            && piece.start > last.end + cover::TOUCH
+            && let Some(mut t) = tail.take()
+        {
+            t.start = t.start.max(last.end);
+            if t.start <= last.end + cover::TOUCH && t.end > t.start {
+                if t.end > piece.start {
+                    let rest = CoverEntry {
+                        start: piece.end,
+                        ..t.clone()
+                    };
+                    t.end = piece.start;
+                    if rest.end > rest.start {
+                        tail = Some(rest);
+                    }
+                }
+                chained.push(t);
             }
-            _ => chained.push(piece),
+        }
+        if let Some(last) = chained.last_mut() {
+            if piece.start - last.start <= MOVE_SAME_START {
+                // Never union same-start pieces at different places.
+                separate.push(piece);
+                continue;
+            }
+            if last.end > piece.start {
+                if last.end > piece.end {
+                    let next_tail = CoverEntry {
+                        start: piece.end,
+                        ..last.clone()
+                    };
+                    if tail.as_ref().is_none_or(|t| next_tail.end > t.end) {
+                        tail = Some(next_tail);
+                    }
+                }
+                last.end = piece.start;
+            }
+        }
+        chained.push(piece);
+    }
+    if let Some(mut t) = tail
+        && let Some(last) = chained.last()
+    {
+        t.start = t.start.max(last.end);
+        if t.end > t.start + MOVE_SAME_START && t.start <= last.end + cover::TOUCH {
+            chained.push(t);
         }
     }
-    let first = chained[0].clone();
-    for i in 0..chained.len() {
-        let next = chained.get(i + 1).map_or(end, |n| n.start);
-        let piece = &mut chained[i];
-        piece.end = next;
-        piece.text_original = first.text_original.clone();
-        piece.text = first.text.clone();
-        piece.fg = first.fg.clone();
+    // Normalise text/colours within each contiguous touching run so
+    // `cover::merge_moving` keys every sampled position of the run.
+    let mut run_start = 0;
+    while run_start < chained.len() {
+        let mut run_end = run_start + 1;
+        while run_end < chained.len()
+            && (chained[run_end].start - chained[run_end - 1].end).abs() <= cover::TOUCH
+        {
+            run_end += 1;
+        }
+        if run_end - run_start >= 2 {
+            let first = chained[run_start].clone();
+            for piece in &mut chained[run_start..run_end] {
+                piece.text_original = first.text_original.clone();
+                piece.text = first.text.clone();
+                piece.fg = first.fg.clone();
+            }
+        }
+        run_start = run_end;
     }
     covers.extend(chained);
+    covers.extend(separate);
 }
 
 /// The covers for every translated text: each on the plate the source
@@ -1748,7 +1899,8 @@ fn text_of((i, c): (usize, &CoverEntry)) -> ScreenText {
 
 /// Places `covers` as text clips, the pieces of a moving caption as one
 /// keyed clip: the clips' ids, and a review note for each cover whose box
-/// had to grow for its words.
+/// had to grow, had no room to grow without overlapping another cover, or
+/// could not be measured.
 fn place_covers(
     api: &mut Api,
     project: &str,
@@ -1756,20 +1908,40 @@ fn place_covers(
     (width, height): (u32, u32),
 ) -> Result<(Vec<String>, Vec<String>), Stop> {
     let moving = cover::merge_moving(covers.iter().map(Cover::from).collect());
+    let mut boxes: Vec<Vec<cover_fit::SpanBox>> = moving
+        .iter()
+        .map(|m| cover::span_boxes(m, None, width, height))
+        .collect();
     let mut ids = Vec::with_capacity(moving.len());
     let mut notes = Vec::new();
-    for m in moving {
-        let placement = m.commands(width, height);
+    for (i, m) in moving.iter().enumerate() {
+        let others: Vec<cover_fit::SpanBox> = boxes
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .flat_map(|(_, bs)| bs.iter().copied())
+            .collect();
+        let placement = m.commands_avoiding(&others, width, height);
+        boxes[i] = cover::span_boxes(m, Some(placement.size), width, height);
         if placement.grew {
             log::info!(
                 "the cover at {:.2} s grew to fit {:?}",
                 m.cover.start,
                 m.cover.text
             );
-            notes.push(format!(
-                "{} ô chữ đã nới cho vừa chữ mới",
-                mmss(m.cover.start)
-            ));
+            notes.push(format!("{} {GROW_NOTE}", mmss(m.cover.start)));
+        }
+        if let Some(issue) = placement.issue {
+            let why = match issue {
+                cover_fit::FitIssue::NoRoom => NO_ROOM_NOTE,
+                cover_fit::FitIssue::Unmeasured => UNMEASURED_NOTE,
+            };
+            log::warn!(
+                "the cover at {:.2} s needs review ({issue:?}): {:?}",
+                m.cover.start,
+                m.cover.text
+            );
+            notes.push(format!("{} {why}", mmss(m.cover.start)));
         }
         let id = apply(api, project, placement.add)?
             .created_id
@@ -2353,16 +2525,24 @@ mod tests {
 
     #[test]
     fn added_pieces_of_one_mark_become_one_moving_cover() {
-        // What the f032 verify did: the build's cover, then two more at
-        // nearby places within a second.
+        // A moving watermark sampled at three successive positions within
+        // box size: every sampled position is keyed and no union static box
+        // is held.
+        let positions = [
+            (2.5, 4.5, [617, 615, 53, 25]),
+            (3.0, 4.0, [640, 630, 46, 23]),
+            (3.5, 4.5, [620, 645, 54, 24]),
+        ];
         let mut covers = vec![
             entry(0.0, 1.0, [150, 725, 700, 69]),
-            entry_of(&mark(3.0, 4.0, [650, 630, 46, 23]), 3.0, 4.0, "Kwai".into()),
+            entry_of(
+                &mark(positions[1].0, positions[1].1, positions[1].2),
+                positions[1].0,
+                positions[1].1,
+                "Kwai".into(),
+            ),
         ];
-        for (start, end, b) in [
-            (2.5, 4.5, [617, 587, 53, 25]),
-            (3.0, 4.0, [603, 656, 54, 24]),
-        ] {
+        for (start, end, b) in [positions[0], positions[2]] {
             covers.push(entry_of(&mark(start, end, b), start, end, "Kwai".into()));
             let added = covers.len() - 1;
             join_added(&mut covers, added);
@@ -2375,10 +2555,151 @@ mod tests {
         assert_eq!(marks.len(), 1, "{moving:#?}");
         let one = marks[0];
         assert_eq!((one.cover.start, one.cover.end), (2.5, 4.5));
-        assert!(one.keys.len() > 1, "{:?}", one.keys);
         assert!(one.cover.text.is_empty());
+        // Box size is the largest single sighting, not a union static box.
+        assert_eq!(one.cover.box_permille[2], 54);
+        assert_eq!(one.cover.box_permille[3], 25);
+        // Every sampled position is keyed.
+        for (_, _, [x, y, w, h]) in positions {
+            let want_x = (f64::from(x) + f64::from(w) / 2.0) / 1000.0 - 0.5;
+            let want_y = (f64::from(y) + f64::from(h) / 2.0) / 1000.0 - 0.5;
+            assert!(
+                one.keys.iter().any(|k| {
+                    (k.offset_x - want_x).abs() < 1e-9 && (k.offset_y - want_y).abs() < 1e-9
+                }),
+                "missing key for [{x},{y},{w},{h}] in {:?}",
+                one.keys
+            );
+        }
         // The caption elsewhere is left alone.
         assert_eq!(moving.len(), 2);
+    }
+
+    #[test]
+    fn join_added_keeps_wide_captions_same_start_and_gaps_apart() {
+        // 1. Real 700-950-wide caption boxes are never joined (not Graphic /
+        // platform marks), even when sharing text and overlapping in time.
+        let mut wide = vec![
+            entry(1.0, 3.0, [50, 120, 900, 80]),
+            entry(2.0, 4.0, [25, 720, 950, 90]),
+        ];
+        join_added(&mut wide, 1);
+        assert_eq!(wide.len(), 2);
+        assert_eq!((wide[0].start, wide[0].end), (1.0, 3.0));
+        assert_eq!((wide[1].start, wide[1].end), (2.0, 4.0));
+        assert_eq!(
+            cover::merge_moving(wide.iter().map(Cover::from).collect()).len(),
+            2
+        );
+
+        let mut close_captions = vec![
+            entry(1.0, 2.5, [150, 700, 700, 80]),
+            entry(2.0, 3.5, [150, 710, 700, 80]),
+        ];
+        join_added(&mut close_captions, 1);
+        assert_eq!(close_captions[0].end, 2.5);
+        assert_eq!(close_captions[1].start, 2.0);
+
+        // 2. Graphic marks whose centres are farther apart than the larger
+        // box's own height (dy = 40 > 25, though <= 2*50) are not joined.
+        let mut too_far = vec![
+            entry_of(&mark(1.0, 3.0, [600, 600, 50, 25]), 1.0, 3.0, "".into()),
+            entry_of(&mark(2.0, 4.0, [600, 640, 50, 25]), 2.0, 4.0, "".into()),
+        ];
+        join_added(&mut too_far, 1);
+        assert_eq!(too_far.len(), 2);
+        assert_eq!(too_far[0].end, 3.0);
+        assert_eq!(
+            cover::merge_moving(too_far.iter().map(Cover::from).collect()).len(),
+            2
+        );
+
+        // 3. Same-start Graphic marks at different places are never unioned.
+        let mut same_start = vec![
+            entry_of(&mark(3.0, 4.0, [600, 600, 50, 25]), 3.0, 4.0, "".into()),
+            entry_of(&mark(3.0, 4.0, [630, 610, 50, 25]), 3.0, 4.0, "".into()),
+        ];
+        join_added(&mut same_start, 1);
+        assert_eq!(same_start.len(), 2);
+        let boxes: Vec<[u16; 4]> = same_start.iter().map(|c| c.box_permille).collect();
+        assert!(boxes.contains(&[600, 600, 50, 25]), "{boxes:?}");
+        assert!(boxes.contains(&[630, 610, 50, 25]), "{boxes:?}");
+
+        // 4. A time gap between nearby Graphic marks is never bridged.
+        let mut gapped = vec![
+            entry_of(&mark(1.0, 2.0, [600, 600, 50, 25]), 1.0, 2.0, "".into()),
+            entry_of(&mark(2.5, 3.5, [620, 610, 50, 25]), 2.5, 3.5, "".into()),
+        ];
+        join_added(&mut gapped, 1);
+        assert_eq!(gapped.len(), 2);
+        assert_eq!((gapped[0].start, gapped[0].end), (1.0, 2.0));
+        assert_eq!((gapped[1].start, gapped[1].end), (2.5, 3.5));
+        assert_eq!(
+            cover::merge_moving(gapped.iter().map(Cover::from).collect()).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn platform_marks_match_whole_tokens_only() {
+        let graphic = |s: &str| {
+            let mut t = mark(1.0, 2.0, [600, 600, 80, 30]);
+            t.text_original = s.into();
+            t
+        };
+        for yes in ["TikTok @shop", "Snack Video @abc", "抖音 @user", "#CapCut"] {
+            assert!(is_platform_mark(&graphic(yes)), "should match: {yes}");
+        }
+        for no in [
+            "Showreels 2026",
+            "Kwaidan",
+            "likee_fan",
+            "快手菜",
+            "unreels",
+        ] {
+            assert!(!is_platform_mark(&graphic(no)), "substring matched: {no}");
+        }
+    }
+
+    #[test]
+    fn review_merge_keeps_distinct_leftovers_and_drops_stale_build_grow() {
+        let grow = format!("00:05 {GROW_NOTE}");
+        let leftover = "00:03 chữ cũ còn sót".to_owned();
+        let duck = "00:00 không giảm được nhạc nền".to_owned();
+
+        // Distinct leftover notes at the same second are both kept; duplicate
+        // grow notes are collapsed to one.
+        let merged = merge_reviews(
+            Vec::new(),
+            Vec::new(),
+            vec![duck.clone(), grow.clone()],
+            ReviewFile {
+                review: vec![leftover.clone(), leftover.clone(), grow.clone()],
+                replaced_covers: false,
+            },
+        );
+        assert_eq!(
+            merged,
+            vec![
+                duck.clone(),
+                grow.clone(),
+                leftover.clone(),
+                leftover.clone()
+            ]
+        );
+
+        // When verify re-placed covers without growing 00:05, build's stale
+        // grow note is dropped while build's duck note stays.
+        let replaced = merge_reviews(
+            Vec::new(),
+            Vec::new(),
+            vec![duck.clone(), grow],
+            ReviewFile {
+                review: vec![leftover.clone(), leftover.clone()],
+                replaced_covers: true,
+            },
+        );
+        assert_eq!(replaced, vec![duck, leftover.clone(), leftover]);
     }
 
     #[test]

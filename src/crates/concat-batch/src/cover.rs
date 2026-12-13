@@ -74,7 +74,7 @@ const GROW: f64 = 0.04;
 const RADIUS: f64 = 0.2;
 /// Pieces of one caption whose times are this close, in seconds (two
 /// frames at 30 fps), are one moving caption.
-const TOUCH: f64 = 0.07;
+pub(crate) const TOUCH: f64 = 0.07;
 /// How long before the next piece's start a moving cover holds the last
 /// piece's place, in seconds: a frame at 60 fps, under one at 30, so the
 /// box jumps with the words instead of sliding off them.
@@ -93,9 +93,15 @@ fn grown(box_permille: [u16; 4]) -> (f64, f64, f64, f64) {
 
 /// `cover`'s look: a rounded plate the grown box's size, held inside the
 /// frame, in the box's colour, the words centred on it at the largest size
-/// that fits (see [`cover_fit`]); and whether the box had to grow for them.
-fn layout(cover: &Cover, frame_w: u32, frame_h: u32) -> (TextStyle, bool) {
-    let (_, _, w, h) = grown(cover.box_permille);
+/// that fits (see [`cover_fit`]); whether the box had to grow for them; and
+/// any fit issue that needs a person to look.
+fn layout(
+    cover: &Cover,
+    others: &[cover_fit::SpanBox],
+    frame_w: u32,
+    frame_h: u32,
+) -> (TextStyle, bool, Option<cover_fit::FitIssue>) {
+    let (cx, cy, w, h) = grown(cover.box_permille);
     let mut style = TextStyle {
         content: cover.text.clone(),
         color: cover.fg.clone(),
@@ -105,11 +111,20 @@ fn layout(cover: &Cover, frame_w: u32, frame_h: u32) -> (TextStyle, bool) {
         ..TextStyle::default()
     };
     let max_lines = cover.text_original.lines().count().max(1) + 1;
+    let box_at = cover_fit::SpanBox {
+        start: cover.start,
+        end: cover.end,
+        offset_x: cx - 0.5,
+        offset_y: cy - 0.5,
+        width: w,
+        height: h,
+    };
     let fitted = cover_fit::fit(
         &title_of(&style),
         &cover.text,
         max_lines,
-        (w, h),
+        box_at,
+        others,
         (frame_w, frame_h),
     );
     style.content = fitted.content;
@@ -117,7 +132,7 @@ fn layout(cover: &Cover, frame_w: u32, frame_h: u32) -> (TextStyle, bool) {
     style.max_width = fitted.width;
     style.max_height = fitted.height;
     style.background_radius = RADIUS * fitted.height.min(h);
-    (style, fitted.grew)
+    (style, fitted.grew, fitted.issue)
 }
 
 /// `style`'s box centred `(offset_x, offset_y)` from the frame's centre,
@@ -191,12 +206,61 @@ pub fn commands(
     frame_h: u32,
 ) -> (Command, Box<dyn Fn(String) -> Command>) {
     let (cx, cy, _, _) = grown(cover.box_permille);
-    let (style, _) = layout(cover, frame_w, frame_h);
+    let (style, _, _) = layout(cover, &[], frame_w, frame_h);
     let (offset_x, offset_y) = inside((cx - 0.5, cy - 0.5), &style, frame_w, frame_h);
     (
         add(cover, style, offset_y),
         Box::new(move |clip_id| place(clip_id, offset_x, offset_y)),
     )
+}
+
+/// The boxes `moving` occupies on screen, held inside the frame, using
+/// `size` (`(width, height)` in frame fractions) when known or its own
+/// grown box otherwise.
+pub fn span_boxes(
+    moving: &MovingCover,
+    size: Option<(f64, f64)>,
+    frame_w: u32,
+    frame_h: u32,
+) -> Vec<cover_fit::SpanBox> {
+    let (cx, cy, gw, gh) = grown(moving.cover.box_permille);
+    let (w, h) = size.unwrap_or((gw, gh));
+    if moving.keys.len() <= 1 {
+        let raw = moving
+            .keys
+            .first()
+            .map_or((cx - 0.5, cy - 0.5), |k| (k.offset_x, k.offset_y));
+        let (offset_x, offset_y) = cover_fit::inside(raw, w, h, frame_w, frame_h);
+        return vec![cover_fit::SpanBox {
+            start: moving.cover.start,
+            end: moving.cover.end,
+            offset_x,
+            offset_y,
+            width: w,
+            height: h,
+        }];
+    }
+    let mut out = Vec::with_capacity(moving.keys.len());
+    for (i, key) in moving.keys.iter().enumerate() {
+        let end = moving
+            .keys
+            .get(i + 1)
+            .map_or(moving.cover.end, |next| next.time);
+        if end <= key.time {
+            continue;
+        }
+        let (offset_x, offset_y) =
+            cover_fit::inside((key.offset_x, key.offset_y), w, h, frame_w, frame_h);
+        out.push(cover_fit::SpanBox {
+            start: key.time,
+            end,
+            offset_x,
+            offset_y,
+            width: w,
+            height: h,
+        });
+    }
+    out
 }
 
 /// What places one [`MovingCover`].
@@ -210,13 +274,30 @@ pub struct Placement {
     /// Whether the box had to grow past the old words' for the new ones to
     /// fit at a readable size: a person should look.
     pub grew: bool,
+    /// Any fit issue that needs a person to look (no room to grow without
+    /// overlapping another cover, or words could not be measured).
+    pub issue: Option<cover_fit::FitIssue>,
+    /// The placed box's final `(width, height)` in frame fractions.
+    pub size: (f64, f64),
 }
 
 impl MovingCover {
     /// The commands that place this cover; see [`Placement`].
     pub fn commands(&self, frame_w: u32, frame_h: u32) -> Placement {
+        self.commands_avoiding(&[], frame_w, frame_h)
+    }
+
+    /// The commands that place this cover while avoiding concurrent boxes in
+    /// `others`; see [`Placement`].
+    pub fn commands_avoiding(
+        &self,
+        others: &[cover_fit::SpanBox],
+        frame_w: u32,
+        frame_h: u32,
+    ) -> Placement {
         let (cx, cy, _, _) = grown(self.cover.box_permille);
-        let (style, grew) = layout(&self.cover, frame_w, frame_h);
+        let (style, grew, issue) = layout(&self.cover, others, frame_w, frame_h);
+        let size = (style.max_width, style.max_height);
         let held = |key: CoverKey| {
             let (offset_x, offset_y) =
                 inside((key.offset_x, key.offset_y), &style, frame_w, frame_h);
@@ -266,6 +347,8 @@ impl MovingCover {
             add,
             then: Box::new(then),
             grew,
+            issue,
+            size,
         }
     }
 }
@@ -386,7 +469,12 @@ mod tests {
 
     #[test]
     fn long_words_shrink_until_they_fit() {
-        let (short, _) = layout(&cover("Sale", 0.0, 1.0, [300, 450, 400, 100]), 1080, 1920);
+        let (short, _, _) = layout(
+            &cover("Sale", 0.0, 1.0, [300, 450, 400, 100]),
+            &[],
+            1080,
+            1920,
+        );
         // One word starts at 60 % of the box's height and steps down at
         // most once for the air around it.
         assert!(
@@ -394,13 +482,14 @@ mod tests {
             "{}",
             short.font_size
         );
-        let (long, _) = layout(
+        let (long, _, _) = layout(
             &cover(
                 "Order now and get free shipping on every bottle today",
                 0.0,
                 1.0,
                 [300, 450, 400, 100],
             ),
+            &[],
             1080,
             1920,
         );
@@ -612,5 +701,31 @@ mod tests {
         assert!(moving.iter().all(|m| m.keys.len() == 1));
         let place = moving[0].commands(1080, 1920).then;
         assert_eq!(place("c1".to_owned()).len(), 1, "no keys for one piece");
+    }
+
+    #[test]
+    fn moving_cover_commands_avoiding_blocks_overlap_and_flags_issue() {
+        let moving = merge_moving(vec![
+            cover(
+                "burns fat, penetrates deep at the cellular level",
+                5.0,
+                9.0,
+                [300, 700, 400, 50],
+            ),
+            cover("Top", 6.0, 10.0, [300, 640, 400, 50]),
+            cover("Bottom", 6.0, 10.0, [300, 760, 400, 50]),
+            cover("Left", 6.0, 10.0, [80, 700, 185, 50]),
+            cover("Right", 6.0, 10.0, [735, 700, 185, 50]),
+        ]);
+        let others: Vec<cover_fit::SpanBox> = moving[1..]
+            .iter()
+            .flat_map(|m| span_boxes(m, None, 720, 1280))
+            .collect();
+        let placed = moving[0].commands_avoiding(&others, 720, 1280);
+        assert!(!placed.grew);
+        assert_eq!(placed.issue, Some(cover_fit::FitIssue::NoRoom));
+        let (_, _, gw, gh) = grown([300, 700, 400, 50]);
+        assert!((placed.size.0 - gw).abs() < 1e-9);
+        assert!((placed.size.1 - gh).abs() < 1e-9);
     }
 }

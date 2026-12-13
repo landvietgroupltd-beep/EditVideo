@@ -41,10 +41,14 @@ Field reference (`concat_batch::job::JobSpec`):
 
 ## Step 2: Run workers (parallel up to concurrency limit)
 
-Run each job in its own process:
+Run each job in its own process (on Windows PowerShell, use `Start-Process -Wait` or pipe output, because `PAO.exe` is a Windows GUI subsystem binary and bare `& PAO.exe` returns immediately without waiting):
 
 ```powershell
-& "E:\PAO\PAO.exe" --batch-job "E:\PAO Batch\my-video-slug\batch\job.json"
+$p = Start-Process -FilePath "E:\PAO\PAO.exe" `
+    -ArgumentList "--batch-job", "E:\PAO Batch\my-video-slug\batch\job.json" `
+    -NoNewWindow -Wait -PassThru `
+    -RedirectStandardOutput "E:\PAO Batch\my-video-slug\batch\stdout.jsonl"
+$p.ExitCode
 ```
 
 - **Concurrency:** Up to **3** jobs in parallel with `Auto` / `Antigravity`; **1** at a time when using `ApiKey` (free tier).
