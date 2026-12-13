@@ -195,7 +195,8 @@ export component BatchTabBar inherits Rectangle {
                 }
 
                 closed-list := PopupWindow {
-                    x: closed-chip.width - self.width;
+                    // Right-aligned to the chip, but never past the bar's left edge.
+                    x: Math.max(closed-chip.width - self.width, -closed-chip.absolute-position.x + root.absolute-position.x);
                     y: closed-chip.height + 4px;
                     width: 260px;
                     height: Math.min(rows.preferred-height, 300px) + 2px;

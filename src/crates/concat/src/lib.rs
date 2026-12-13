@@ -2427,6 +2427,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         app.on_batch_use_source(on_window!(|state, tab: SharedString| {
             state.handle(Msg::Batch(BatchMsg::UseSource(id(tab))));
         }));
+        app.on_batch_source_cleared(on_window!(|state, tab: SharedString| {
+            state.handle(Msg::Batch(BatchMsg::SourceCleared(id(tab))));
+        }));
         app.on_batch_open_folder(on_window!(|state, tab: SharedString| {
             state.handle(Msg::Batch(BatchMsg::OpenFolder(id(tab))));
         }));

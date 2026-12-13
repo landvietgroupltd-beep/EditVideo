@@ -262,6 +262,14 @@ export component App inherits Window {
     // whatever held the focus: the keys go back to the window's own.
     property <bool> batch-shown: root.batch-panel.shown;
     changed batch-shown => { keys.focus(); }
+    // The paste box goes when its tab stops needing a page source, while
+    // the panel stays: its focus comes back here too.
+    property <bool> batch-pasting: root.batch-panel.shown && root.batch-panel.state == 3;
+    changed batch-pasting => {
+        if (!root.batch-pasting) {
+            keys.focus();
+        }
+    }
     changed sheet-open => {
         if (!root.sheet-open) {
             keys.focus();
@@ -832,6 +840,7 @@ export component App inherits Window {
                 gender-changed(id, index) => { root.batch-tab-gender(id, index); }
                 source-pasted(id, text) => { root.batch-source-pasted(id, text); }
                 use-source(id) => { root.batch-use-source(id); }
+                source-cleared(id) => { root.batch-source-cleared(id); }
                 back => { root.batch-deselect(); }
             }
 
@@ -1226,6 +1235,7 @@ export component App inherits Window {
     callback batch-tab-gender(id: string, index: int);
     callback batch-source-pasted(id: string, text: string);
     callback batch-use-source(id: string);
+    callback batch-source-cleared(id: string);
     callback batch-open-folder(id: string);
     callback batch-deselect();
     callback batch-reopen(id: string);

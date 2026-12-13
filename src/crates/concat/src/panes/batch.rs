@@ -13,6 +13,7 @@
 //! other keeps asking, and takes the queue over once the first has gone
 //! (a restart for a setting starts the new process while the old exits).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -85,7 +86,10 @@ pub enum BatchMsg {
     TabLanguage(String, i32),
     TabGender(String, i32),
     /// The page source pasted for a tab whose link failed.
+    /// A paste into the box: added to what the tab already holds.
     SourceEdited(String, String),
+    /// The box's Clear: what the tab holds is thrown away.
+    SourceCleared(String),
     UseSource(String),
     OpenFolder(String),
     /// Back to the editor: no tab chosen.
@@ -125,7 +129,7 @@ pub struct BatchPane {
     /// The chosen tab's facts read off its folder, so a publish reads no disk.
     info: Option<Info>,
     /// Page sources pasted, by tab.
-    sources: std::collections::HashMap<String, String>,
+    sources: HashMap<String, String>,
 }
 
 /// What a chosen tab's folder says: its export and how far it got.
@@ -204,11 +208,13 @@ impl BatchPane {
                 if let Some(supervisor) = &mut self.supervisor {
                     supervisor.cancel(&id);
                 }
+                self.refresh_info_of(&id);
             }
             BatchMsg::Start(id) => {
                 if let Some(supervisor) = &mut self.supervisor {
                     supervisor.start(&id);
                 }
+                self.refresh_info_of(&id);
             }
             BatchMsg::TabLanguage(id, index) => {
                 let gender = self.tab(&id).map(|tab| tab.gender);
@@ -227,14 +233,11 @@ impl BatchPane {
                     supervisor.set_options(&id, &language, gender_of(index));
                 }
             }
-            // The whole box each time, so the size said is what is held;
-            // emptied by its Clear.
-            BatchMsg::SourceEdited(id, text) => {
-                if text.is_empty() {
-                    self.sources.remove(&id);
-                } else {
-                    self.sources.insert(id, text);
-                }
+            // The box keeps no text: each paste arrives once, as it was
+            // pasted, and is added to the rest.
+            BatchMsg::SourceEdited(id, chunk) => append_source(&mut self.sources, id, &chunk),
+            BatchMsg::SourceCleared(id) => {
+                self.sources.remove(&id);
             }
             BatchMsg::UseSource(id) => {
                 let html = self.sources.get(&id).cloned().unwrap_or_default();
@@ -244,6 +247,7 @@ impl BatchPane {
                 match supervisor.retry_with_source(&id, &html) {
                     Ok(()) => {
                         self.sources.remove(&id);
+                        self.refresh_info_of(&id);
                     }
                     Err(error) => {
                         log::warn!("batch: tab {id}: the page source was not used: {error}");
@@ -294,6 +298,14 @@ impl BatchPane {
                 export: export_path(&tab.project_dir),
                 steps: steps_done(&tab.project_dir),
             });
+    }
+
+    /// [`Self::refresh_info`] when `id` is the chosen tab: its state was
+    /// just changed from here, not by a tick.
+    fn refresh_info_of(&mut self, id: &str) {
+        if self.selected.as_deref() == Some(id) {
+            self.refresh_info();
+        }
     }
 
     /// The open project's folder, as the studio has it.
@@ -755,9 +767,33 @@ fn format_size(bytes: usize) -> String {
     }
 }
 
+/// Adds one paste to what tab `id` holds.
+fn append_source(sources: &mut HashMap<String, String>, id: String, chunk: &str) {
+    if !chunk.is_empty() {
+        sources.entry(id).or_default().push_str(chunk);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pastes_add_up_and_the_link_is_still_found() {
+        let mut sources = HashMap::new();
+        let first = r#"<script>{"browser_native_hd_url":"https:\/\/video.xx.fbcdn"#;
+        let second = r#".net\/v\/a.mp4?x=1","other":1}</script>"#;
+        append_source(&mut sources, "t".into(), first);
+        append_source(&mut sources, "t".into(), "");
+        append_source(&mut sources, "t".into(), second);
+        let held = &sources["t"];
+        assert_eq!(held, &format!("{first}{second}"));
+        assert_eq!(
+            concat_batch::download::video_urls_in_source(held),
+            ["https://video.xx.fbcdn.net/v/a.mp4?x=1"]
+        );
+        assert!(!sources.contains_key("u"));
+    }
 
     #[test]
     fn links_are_one_a_line() {
