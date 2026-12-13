@@ -105,6 +105,8 @@ Mở **Cài đặt › Dựng hàng loạt**.
 
 Cũng trong trang này: **Thư mục làm việc** (mặc định `Videos\PAO Batch`), **Số video chạy cùng lúc** (1 đến 6; mặc định 3, hoặc 1 khi chọn Chỉ API key vì gói miễn phí cho ít lượt gọi) và **Bộ tải video (yt-dlp)** với nút **Cập nhật bộ tải**: bấm khi link Facebook bỗng không tải được nữa, dòng bên cạnh cho biết kết quả.
 
+- **Chế độ an toàn quảng cáo (chính sách Facebook):** mặc định tắt (giữ nguyên nội dung gốc). Khi bật, PAO tự động viết lại lời thoại, chữ trên video (kể cả chữ tiếng Anh có sẵn) và caption Facebook để bỏ cam kết giảm cân/đốt mỡ/thải độc, cam kết theo số ngày/đêm, câu nhắm vào ngoại hình người xem, khan hiếm ảo và kêu gọi để lại số điện thoại, đồng thời giữ nguyên tên sản phẩm và ưu đãi thật; nếu sau khi thử lại vẫn còn câu nghi vi phạm, PAO ghi chú vào mục cần rà soát chứ không dừng việc. **Lưu ý:** chế độ này chỉ xử lý lời và chữ, **không sửa hình ảnh gốc** nên các cảnh khoe eo thon hoặc cận cảnh cơ thể vẫn có thể bị Facebook từ chối quảng cáo; khi lên chiến dịch quảng cáo, nhớ đặt **độ tuổi đối tượng từ 18+**.
+
 ### Dùng hằng ngày
 
 1. Bấm **Thêm video** trên thanh tab.
