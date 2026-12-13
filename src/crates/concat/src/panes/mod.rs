@@ -16,6 +16,7 @@
 
 pub mod assistant;
 pub mod batch;
+pub mod batch_settings;
 pub mod captions;
 pub mod export;
 pub mod glide;
@@ -91,6 +92,9 @@ pub fn activity(msg: &Msg) -> Option<Activity> {
         }
         Msg::Batch(msg) => {
             return batch::activity(msg).map(|(level, line)| Activity::once(level, line));
+        }
+        Msg::Settings(SettingsMsg::Batch(msg)) => {
+            return Some(Activity::once(Debug, batch_settings::activity(msg)));
         }
         Msg::Monitor(MonitorMsg::Frame(..) | MonitorMsg::Request | MonitorMsg::Refine)
         | Msg::Timeline(

@@ -32,13 +32,13 @@ use crate::prefs::Preferences;
 
 /// The state file, in the config folder.
 const FILE: &str = "batch.json";
-/// The Gemini API model used when the settings name none: a Flash model
-/// the free tier serves.
-const DEFAULT_MODEL: &str = DEFAULT_GEMINI_MODEL;
 /// Workers at once when the settings name no number.
 const DEFAULT_CONCURRENCY: usize = 3;
+/// The same when only the API key's free tier runs the jobs, whose
+/// requests a minute are few.
+const DEFAULT_FREE_CONCURRENCY: usize = 1;
 /// The most workers the settings may ask for.
-const MAX_CONCURRENCY: usize = 8;
+pub const MAX_CONCURRENCY: usize = 6;
 /// The longest `batch.json` goes without progress it has not saved.
 const PROGRESS_SAVE_EVERY: Duration = Duration::from_secs(2);
 /// The environment variable that names a program to run in place of this
@@ -130,12 +130,60 @@ struct Fetch {
     cancel: Arc<AtomicBool>,
 }
 
+/// What the settings say jobs run with, read when a job is added or
+/// started.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobSettings {
+    /// The folder new tabs' projects are made in.
+    pub root: PathBuf,
+    /// Workers at once.
+    pub concurrency: usize,
+    /// Which AI the jobs ask.
+    pub ai_backend: AiBackend,
+    /// The Gemini API model.
+    pub gemini_model: String,
+    /// The Antigravity model.
+    pub agy_model: String,
+}
+
+impl JobSettings {
+    /// The settings as the preferences hold them, with their defaults.
+    pub fn from_prefs(prefs: &Preferences) -> JobSettings {
+        let named = |model: &Option<String>, default: &str| {
+            model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or(default)
+                .to_owned()
+        };
+        let ai_backend = prefs.ai_backend.unwrap_or_default();
+        JobSettings {
+            root: prefs.batch_dir.clone().unwrap_or_else(default_root),
+            concurrency: prefs
+                .batch_concurrency
+                .map_or(default_concurrency(ai_backend), usize::from)
+                .clamp(1, MAX_CONCURRENCY),
+            ai_backend,
+            gemini_model: named(&prefs.gemini_model, DEFAULT_GEMINI_MODEL),
+            agy_model: named(&prefs.agy_model, DEFAULT_AGY_MODEL),
+        }
+    }
+}
+
+/// Workers at once when the settings name no number: one for the API
+/// key's free tier alone, three otherwise.
+pub fn default_concurrency(backend: AiBackend) -> usize {
+    match backend {
+        AiBackend::ApiKey => DEFAULT_FREE_CONCURRENCY,
+        AiBackend::Auto | AiBackend::Antigravity => DEFAULT_CONCURRENCY,
+    }
+}
+
 /// The queue and its workers.
 pub struct Supervisor {
     config: PathBuf,
-    root: PathBuf,
-    concurrency: usize,
-    gemini_model: String,
+    settings: JobSettings,
     worker_program: Option<PathBuf>,
     /// Arguments in place of `--batch-job <job.json>`; the tests' sleeper.
     worker_args: Option<Vec<std::ffi::OsString>>,
@@ -156,21 +204,11 @@ impl Supervisor {
     /// Reads `<config>/batch.json` and the settings. Tabs found `Running`
     /// become `Queued`, so they resume where their marker files say.
     pub fn load(dirs: &AppDirs) -> Supervisor {
-        let prefs = Preferences::load(dirs);
-        let root = prefs.batch_dir.clone().unwrap_or_else(default_root);
-        let concurrency = prefs
-            .batch_concurrency
-            .map_or(DEFAULT_CONCURRENCY, usize::from)
-            .clamp(1, MAX_CONCURRENCY);
-        let model = prefs
-            .gemini_model
-            .clone()
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-        Supervisor::with(dirs.config.clone(), root, concurrency, model)
+        let settings = JobSettings::from_prefs(&Preferences::load(dirs));
+        Supervisor::with(dirs.config.clone(), settings)
     }
 
-    fn with(config: PathBuf, root: PathBuf, concurrency: usize, model: String) -> Supervisor {
+    fn with(config: PathBuf, settings: JobSettings) -> Supervisor {
         let (mut tabs, closed) = match std::fs::read(config.join(FILE)) {
             Ok(bytes) => serde_json::from_slice::<Saved>(&bytes)
                 .map(|s| (s.tabs, s.closed))
@@ -194,9 +232,7 @@ impl Supervisor {
         let (tx, rx) = channel();
         Supervisor {
             config,
-            root,
-            concurrency,
-            gemini_model: model,
+            settings,
             worker_program: std::env::var_os(WORKER_VARIABLE).map(PathBuf::from),
             worker_args: None,
             tabs,
@@ -208,6 +244,19 @@ impl Supervisor {
             serial: 0,
             dirty: false,
             last_save: Instant::now(),
+        }
+    }
+
+    /// Takes the settings as they are now: new tabs, and jobs started from
+    /// here on, follow them; running workers keep what they started with.
+    pub fn apply_settings(&mut self, settings: JobSettings) {
+        if settings != self.settings {
+            log::info!(
+                "batch: settings now {:?}, {} at once",
+                settings.ai_backend,
+                settings.concurrency
+            );
+            self.settings = settings;
         }
     }
 
@@ -236,7 +285,7 @@ impl Supervisor {
                         .chain(&self.closed)
                         .any(|t| t.project_dir == path)
             };
-            let project_dir = project_dir_for(&self.root, &title, &taken);
+            let project_dir = project_dir_for(&self.settings.root, &title, &taken);
             self.serial += 1;
             let id = format!("{:x}-{:x}", unix_millis(), self.serial);
             self.tabs.push(Tab {
@@ -472,7 +521,7 @@ impl Supervisor {
             .map(|t| t.id.clone())
             .collect();
         for id in queued {
-            if self.workers.len() >= self.concurrency {
+            if self.workers.len() >= self.settings.concurrency {
                 break;
             }
             if self.fetches.contains_key(&id) {
@@ -509,9 +558,9 @@ impl Supervisor {
             language: tab.language.clone(),
             gender: tab.gender,
             project_dir: tab.project_dir.clone(),
-            gemini_model: self.gemini_model.clone(),
-            ai_backend: AiBackend::default(),
-            agy_model: DEFAULT_AGY_MODEL.to_owned(),
+            gemini_model: self.settings.gemini_model.clone(),
+            ai_backend: self.settings.ai_backend,
+            agy_model: self.settings.agy_model.clone(),
         };
         let folder = tab.project_dir.join("batch");
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -777,11 +826,16 @@ fn kill_tree(child: &mut Child) {
 
 /// The folder jobs live in unless the settings name one: `PAO Batch` in
 /// the person's Videos, else home.
+/// Asked of the system once: Settings › Batch shows it on every redraw.
 fn default_root() -> PathBuf {
-    dirs::video_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("PAO Batch")
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        dirs::video_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("PAO Batch")
+    })
+    .clone()
 }
 
 fn unix_millis() -> u128 {
@@ -885,9 +939,13 @@ mod tests {
     fn supervisor(scratch: &Scratch, concurrency: usize) -> Supervisor {
         let mut s = Supervisor::with(
             scratch.0.join("config"),
-            scratch.0.join("root"),
-            concurrency,
-            "gemini-2.5-pro".into(),
+            JobSettings {
+                root: scratch.0.join("root"),
+                concurrency,
+                ai_backend: AiBackend::Auto,
+                gemini_model: "gemini-2.5-pro".into(),
+                agy_model: DEFAULT_AGY_MODEL.into(),
+            },
         );
         let (program, args) = fake_worker();
         s.worker_program = Some(program);
@@ -953,6 +1011,68 @@ mod tests {
         assert_eq!(running(&s), 3, "{states:?}");
         // The job file the worker is given exists.
         assert!(s.tabs()[1].project_dir.join("batch/job.json").exists());
+    }
+
+    /// What Settings › Batch holds reaches the jobs: the backend, both
+    /// models, the folder, and one worker by default when only the free
+    /// API key runs them.
+    #[test]
+    fn settings_come_from_the_preferences() {
+        let defaults = JobSettings::from_prefs(&Preferences::default());
+        assert_eq!(defaults.concurrency, 3);
+        assert_eq!(defaults.ai_backend, AiBackend::Auto);
+        assert_eq!(defaults.gemini_model, DEFAULT_GEMINI_MODEL);
+        assert_eq!(defaults.agy_model, DEFAULT_AGY_MODEL);
+        let mut free = Preferences::default();
+        free.ai_backend = Some(AiBackend::ApiKey);
+        free.gemini_model = Some(" gemini-3.5-flash-lite ".into());
+        free.agy_model = Some("  ".into());
+        free.batch_dir = Some(PathBuf::from("work"));
+        let got = JobSettings::from_prefs(&free);
+        assert_eq!(got.concurrency, 1);
+        assert_eq!(got.ai_backend, AiBackend::ApiKey);
+        assert_eq!(got.gemini_model, "gemini-3.5-flash-lite");
+        assert_eq!(got.agy_model, DEFAULT_AGY_MODEL);
+        assert_eq!(got.root, PathBuf::from("work"));
+        let chosen = |n| {
+            let mut prefs = Preferences::default();
+            prefs.ai_backend = Some(AiBackend::ApiKey);
+            prefs.batch_concurrency = Some(n);
+            JobSettings::from_prefs(&prefs).concurrency
+        };
+        assert_eq!(chosen(4), 4);
+        assert_eq!(chosen(0), 1);
+        assert_eq!(chosen(40), MAX_CONCURRENCY);
+    }
+
+    #[test]
+    fn a_started_job_runs_with_the_settings_in_effect() {
+        let scratch = Scratch::new("settings");
+        let mut s = supervisor(&scratch, 2);
+        let first = s.add(links(1), "ph", Gender::Female, false);
+        s.apply_settings(JobSettings {
+            root: scratch.0.join("elsewhere"),
+            concurrency: 1,
+            ai_backend: AiBackend::Antigravity,
+            gemini_model: "gemini-3.5-flash".into(),
+            agy_model: "gemini-4-neon-low".into(),
+        });
+        let second = s.add(links(1), "ph", Gender::Female, false);
+        assert!(
+            s.tabs()[1]
+                .project_dir
+                .starts_with(scratch.0.join("elsewhere"))
+        );
+        s.start(&first[0]);
+        s.start(&second[0]);
+        s.tick();
+        assert_eq!(running(&s), 1, "one at once now");
+        let job = s.tabs()[0].project_dir.join("batch/job.json");
+        let spec: JobSpec = serde_json::from_str(&std::fs::read_to_string(job).unwrap()).unwrap();
+        assert_eq!(spec.ai_backend, AiBackend::Antigravity);
+        assert_eq!(spec.agy_model, "gemini-4-neon-low");
+        assert_eq!(spec.gemini_model, "gemini-3.5-flash");
+        s.cancel(&first[0]);
     }
 
     #[test]

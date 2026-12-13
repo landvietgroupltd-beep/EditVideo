@@ -947,6 +947,12 @@ jobs:
           Copy-Item "src\target\${{ matrix.target }}\app\concat.exe" $dir
           Copy-Item "$env:FFMPEG_DIR\bin\*.dll" $dir
           Copy-Item "$env:ORT_DIR\lib\*.dll" $dir
+          # yt-dlp.exe, the batch downloader PAO runs beside itself. Only the
+          # x86_64 build exists as yt-dlp.exe; scripts/ci/deps.lock pins it.
+          if ("${{ matrix.arch }}" -eq "x86_64") {
+            & "$env:ProgramFiles\Git\bin\bash.exe" scripts/ci/fetch.sh ytdlp-win64 "$dir\yt-dlp.exe"
+            if ($LASTEXITCODE -ne 0) { throw "the yt-dlp download failed" }
+          }
           # whisper's DLLs and its CPU modules, one per x86_64 generation
           # (the job's `env` says why), from the bin\ whisper-rs-sys
           # installed them to; see the Linux stage for why not from beside

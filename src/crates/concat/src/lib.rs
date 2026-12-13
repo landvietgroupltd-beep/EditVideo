@@ -2690,6 +2690,40 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             text.to_string(),
         )));
     }));
+    {
+        use crate::panes::batch_settings::BatchSettingsMsg as B;
+        let batch = |msg: B| Msg::Settings(SettingsMsg::Batch(msg));
+        app.on_settings_batch_refresh(on_window!(|state| {
+            state.handle(batch(B::Refresh));
+        }));
+        app.on_settings_batch_backend_changed(on_window!(|state, index: i32| {
+            state.handle(batch(B::BackendChanged(index)));
+        }));
+        app.on_settings_batch_agy_model_changed(on_window!(|state, index: i32| {
+            state.handle(batch(B::AgyModelChanged(index)));
+        }));
+        app.on_settings_batch_key_edited(on_window!(|state, text: SharedString| {
+            state.handle(batch(B::KeyEdited(text.to_string())));
+        }));
+        app.on_settings_batch_gemini_model_changed(on_window!(|state, index: i32| {
+            state.handle(batch(B::GeminiModelChanged(index)));
+        }));
+        app.on_settings_batch_choose_cookies(on_window!(|state| {
+            state.handle(batch(B::ChooseCookies));
+        }));
+        app.on_settings_batch_clear_cookies(on_window!(|state| {
+            state.handle(batch(B::ClearCookies));
+        }));
+        app.on_settings_batch_choose_folder(on_window!(|state| {
+            state.handle(batch(B::ChooseFolder));
+        }));
+        app.on_settings_batch_concurrency_changed(on_window!(|state, index: i32| {
+            state.handle(batch(B::ConcurrencyChanged(index)));
+        }));
+        app.on_settings_batch_update_downloader(on_window!(|state| {
+            state.handle(batch(B::UpdateDownloader));
+        }));
+    }
     app.on_settings_download_base_edited(on_window!(|state, text: SharedString| {
         state.handle(Msg::Settings(SettingsMsg::DownloadBaseEdited(
             text.to_string(),

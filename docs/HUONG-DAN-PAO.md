@@ -86,10 +86,60 @@ Với timeline 9:16, bấm nút vùng an toàn trên khung xem trước. App tô
 
 Trong phần Thuộc tính của clip, mục **Hoạt ảnh** có ba trang: Vào, Ra và Lặp. Một số kiểu có sẵn: Hiện dần, Trượt từ phải, Trượt từ trái, Phóng to, Xoay vào, Nhịp đập, Bồng bềnh, Nhấp nháy.
 
+## Dựng hàng loạt
+
+Dùng khi anh có nhiều video Facebook (reel, video công khai, hoặc video riêng tư mà tài khoản của anh xem được) cần đổi sang bản Philippines: chữ trên hình thành tiếng Anh, giọng đọc thành Taglish (tiếng Tagalog trộn tiếng Anh như người bán hàng online ở Philippines). Mỗi video là một tab, PAO làm ngầm từ đầu đến cuối. Không bước nào cần trả tiền hay gắn thẻ thanh toán.
+
+### Cài đặt một lần
+
+Mở **Cài đặt › Dựng hàng loạt**.
+
+1. **Antigravity (nguồn chính).** Cài Antigravity và đăng nhập bằng tài khoản Google Ultra của anh. Mục **Antigravity** hiện chấm xanh kèm hạn mức còn lại (tuần và 5 giờ); bấm **Làm mới** để xem lại. Nếu hiện "Không tìm thấy Antigravity" thì cài Antigravity và đăng nhập tài khoản Google rồi bấm **Làm mới**. Ô **Mô hình Antigravity** để mặc định (`gemini-4-carbon-medium`) là được.
+2. **Gemini API key (dự phòng, gói miễn phí).** Vào aistudio.google.com → Get API key → Copy, dán vào ô **Gemini API key**. Khoá này chỉ dùng khi Antigravity hết hạn mức hoặc chưa đăng nhập. Nếu máy đã đặt biến môi trường `GEMINI_API_KEY` thì ô ghi "Đang dùng biến môi trường GEMINI_API_KEY" và không cần dán. Ô **Mô hình Gemini API** để mặc định (`gemini-3.5-flash`).
+3. **Nguồn Gemini.** Để **Tự động (Antigravity → API key)**: PAO dùng Antigravity trước, hết hạn mức thì tự chuyển sang API key. Có thể chọn **Chỉ Antigravity** hoặc **Chỉ API key**.
+4. **Khoá ElevenLabs.** Dán vào ô **Khoá API ElevenLabs** ở **Cài đặt › Lời đọc**. PAO dùng số ký tự sẵn có trong tài khoản ElevenLabs của anh.
+5. **Thêm hai giọng vào ElevenLabs.** Trên elevenlabs.io, vào thư viện giọng (Voice Library), thêm hai giọng sau vào **My Voices**: **Lyn Advertising - Commercial Promo VO** (giọng nữ) và **Boy Advertising** (giọng nam). Chưa thêm thì PAO không đọc được.
+6. **Tệp cookies Facebook (chỉ cần cho video riêng tư).** Đăng nhập Facebook trên trình duyệt, xuất cookie ra tệp `cookies.txt` bằng một tiện ích xuất cookie, rồi bấm **Chọn…** ở mục **Tệp cookies Facebook**. Video công khai không cần bước này.
+
+Cũng trong trang này: **Thư mục làm việc** (mặc định `Videos\PAO Batch`), **Số video chạy cùng lúc** (1 đến 6; mặc định 3, hoặc 1 khi chọn Chỉ API key vì gói miễn phí cho ít lượt gọi) và **Bộ tải video (yt-dlp)** với nút **Cập nhật bộ tải**: bấm khi link Facebook bỗng không tải được nữa, dòng bên cạnh cho biết kết quả.
+
+### Dùng hằng ngày
+
+1. Bấm **Thêm video** trên thanh tab.
+2. Dán link, mỗi dòng một link, hoặc bấm **Chọn tệp…** để chọn các tệp MP4 trong máy (hoặc kéo thả tệp MP4 vào cửa sổ).
+3. Chọn **Ngôn ngữ** (hiện có Philippines) và **Giọng đọc** **Nam** hoặc **Nữ**. Lựa chọn áp cho cả loạt; muốn khác thì sửa riêng từng tab khi tab chưa chạy.
+4. Bấm **Bắt đầu dựng**. Hoặc bấm **Thêm** để thêm tab mà chưa chạy, rồi bấm **Bắt đầu dựng** trên từng tab sau.
+
+Các tab chạy ngầm cùng lúc, tối đa bằng số anh đặt trong Cài đặt; tab dư hiện **Đang chờ tới lượt**. Anh chuyển qua lại giữa các tab thoải mái, không tab nào làm tab khác dừng; bấm lại tab đang chọn để về trình chỉnh sửa. Tắt PAO rồi mở lại vẫn thấy đủ tab, và tab đang dở tự chạy tiếp từ bước chưa xong. Bấm **Huỷ** trên tab để dừng riêng tab đó. Đóng tab chỉ bỏ nó khỏi thanh tab, không xoá tệp; tab đã đóng nằm trong mục **Đã đóng** ở cuối thanh tab, bấm vào để mở lại bất cứ lúc nào.
+
+### Trạng thái và cách xử lý
+
+- **Chưa bắt đầu:** tab đã thêm nhưng chưa chạy; bấm **Bắt đầu dựng**.
+- **Đang chờ tới lượt:** tab sẽ chạy ngay khi một video đang chạy xong.
+- **Đang xử lý:** tab hiện bước đang làm (Tải video, Phân tích video, Viết kịch bản mới, Tách nhạc nền, Thu giọng đọc, Dựng dự án, Kiểm tra kết quả, Xuất video, Viết nội dung bài đăng). Chưa mở vào dựng được cho tới khi xong.
+- **Cần mã nguồn trang:** PAO không tải trực tiếp được link (thường là video riêng tư hoặc Facebook chặn). Làm theo các bước hiện trên tab: chép dòng view-source rồi mở nó trong Chrome, nhấn Ctrl+A rồi Ctrl+C để chép cả trang, bấm vào ô trên tab và nhấn Ctrl+V, rồi bấm **Tải bằng mã nguồn**. PAO tự tìm video trong mã nguồn và chạy tiếp. Hoặc tải video về máy rồi thêm lại bằng tệp MP4.
+- **Xong, cần xem lại:** video đã dựng xong nhưng có chỗ PAO không chắc. Tab ghi "Cần xem lại các mốc" kèm thời gian, ví dụ lời đọc không vừa chỗ trống, chữ phủ quá nửa khung, hoặc số tiền có đơn vị tiền tệ nước ngoài (PAO giữ nguyên như bản gốc để anh tự sửa). Mở tab, xem các mốc đó và sửa nếu cần.
+- **Bị lỗi:** một bước thất bại. Tab nói bước nào và vì sao (hết hạn mức Gemini, sai khoá, Antigravity chưa đăng nhập, mất mạng). Sửa nguyên nhân rồi bấm **Chạy lại**; PAO bỏ qua các bước đã xong.
+- **Đã huỷ:** tab đã dừng; bấm **Chạy lại** để làm tiếp.
+
+### Kết quả
+
+- Video nằm trong thư mục làm việc: `<Thư mục làm việc>/<tên-video>/exports/<tên>-ph.mp4`, khổ 1080 rộng, cùng độ dài video gốc. Video không phải 9:16 thì giữ đúng tỉ lệ gốc, không cắt và không thêm viền. Bấm **Mở thư mục** trên tab để tới đó.
+- Bên cạnh có tệp `<tên>-caption.txt` chứa **Nội dung đăng**, cũng hiện ngay trên tab.
+- Bấm vào tab đã xong để mở dự án trong màn hình dựng: sửa tiếp, hoàn tác, và nhờ trợ lý Claude sửa như mọi dự án khác. Chữ trên bao bì sản phẩm thật được giữ nguyên.
+
+### Hạn mức
+
+Không có khoản nào phải trả: Antigravity dùng hạn mức của tài khoản Ultra (xem số còn lại ở Cài đặt › Dựng hàng loạt), API key dùng gói miễn phí, ElevenLabs dùng số ký tự sẵn có trong tài khoản. Khi Antigravity hết hạn mức, chế độ Tự động chuyển sang API key; khi cả hai cùng hết, tab báo "Hết hạn mức Gemini" kèm giờ có lại, anh chờ rồi bấm **Chạy lại**. Chạy nhiều video cùng lúc làm hạn mức hết nhanh hơn; khi chỉ dùng API key nên để **Số video chạy cùng lúc** là 1. Hiện chỉ hỗ trợ Facebook và ngôn ngữ Philippines.
+
+### Riêng tư
+
+Khoá Gemini và ElevenLabs được Windows mã hoá (DPAPI) khi lưu trên máy, chỉ tài khoản Windows của anh mở được, không ghi vào nhật ký và chỉ gửi tới Google và ElevenLabs. Video, khung hình và lời cần dịch được gửi tới Gemini (qua Antigravity hoặc API key) để phân tích, lời đọc gửi tới ElevenLabs.
+
 ## Giao diện tiếng Việt
 
 Toàn bộ chữ trên giao diện là tiếng Việt, kể cả thông báo, lỗi và lý do một thao tác không làm được. Lỗi do bộ phận xử lý bên dưới báo ra (FFmpeg, ổ đĩa, model) cũng được dịch: thay vì "permission denied", anh đọc thấy "không có quyền truy cập". Những chữ giữ tiếng Anh là có chủ ý: đơn vị (px, fps, dB), tên định dạng (H.264, ProRes), tên thương hiệu và tên các mẫu chữ.
 
 ## Riêng tư
 
-PAO không gửi gì về máy chủ của Concat: không kiểm tra cập nhật, không tải thư viện âm thanh online (kho âm thanh có sẵn nằm ngay trong app), không gửi dữ liệu dùng app. Giọng đọc, nhận giọng, dò khoảng lặng và tách người đều chạy trên máy. Mạng chỉ dùng khi anh tự tải model (từ trang của bên phát hành model), khi Trợ lý Claude gọi tới Claude, và khi anh chọn giọng ElevenLabs (chữ cần đọc được gửi tới ElevenLabs). Khoá ElevenLabs lưu trong tệp cài đặt của PAO trên máy, không ghi vào nhật ký.
+PAO không gửi gì về máy chủ của Concat: không kiểm tra cập nhật, không tải thư viện âm thanh online (kho âm thanh có sẵn nằm ngay trong app), không gửi dữ liệu dùng app. Giọng đọc, nhận giọng, dò khoảng lặng và tách người đều chạy trên máy. Mạng chỉ dùng khi anh tự tải model (từ trang của bên phát hành model), khi Trợ lý Claude gọi tới Claude, và khi anh chọn giọng ElevenLabs (chữ cần đọc được gửi tới ElevenLabs). Mạng cũng được dùng khi anh dựng hàng loạt (Gemini qua Antigravity hoặc API key, ElevenLabs, và Facebook qua yt-dlp). Các khoá API (ElevenLabs, Gemini) được Windows mã hoá (DPAPI) trong tệp cài đặt của PAO, chỉ tài khoản Windows của anh mở được, và không ghi vào nhật ký.

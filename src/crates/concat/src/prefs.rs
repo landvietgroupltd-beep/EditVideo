@@ -227,11 +227,17 @@ pub struct Preferences {
     pub gemini_key: Option<String>,
     /// The Gemini model batch localize uses; absent is its default.
     pub gemini_model: Option<String>,
+    /// Which AI batch localize asks: Antigravity, the Gemini API key, or
+    /// the first with the second behind it; absent is that last.
+    pub ai_backend: Option<concat_batch::job::AiBackend>,
+    /// The Antigravity model batch localize uses; absent is its default.
+    pub agy_model: Option<String>,
     /// The Facebook `cookies.txt` yt-dlp is given for private videos.
     pub facebook_cookies: Option<PathBuf>,
     /// Where batch jobs keep their projects; absent is `<Videos>/PAO Batch`.
     pub batch_dir: Option<PathBuf>,
-    /// How many batch jobs run at once; absent is 3.
+    /// How many batch jobs run at once; absent is 1 when only the free API
+    /// key runs them, else 3.
     pub batch_concurrency: Option<u8>,
     /// The Concat API on a socket while the window is open.
     #[serde(default)]

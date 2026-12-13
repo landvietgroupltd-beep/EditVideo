@@ -434,6 +434,16 @@ export component App inherits Window {
     callback settings-download-source-changed(index: int);
     callback settings-download-base-edited(text: string);
     callback settings-elevenlabs-key-edited(text: string);
+    callback settings-batch-refresh();
+    callback settings-batch-backend-changed(index: int);
+    callback settings-batch-agy-model-changed(index: int);
+    callback settings-batch-key-edited(text: string);
+    callback settings-batch-gemini-model-changed(index: int);
+    callback settings-batch-choose-cookies();
+    callback settings-batch-clear-cookies();
+    callback settings-batch-choose-folder();
+    callback settings-batch-concurrency-changed(index: int);
+    callback settings-batch-update-downloader();
     callback settings-server-enabled-changed(on: bool);
     callback settings-server-host-edited(text: string);
     callback settings-server-port-edited(port: int);
@@ -1089,6 +1099,16 @@ export component App inherits Window {
         download-source-changed(index) => { root.settings-download-source-changed(index); }
         download-base-edited(text) => { root.settings-download-base-edited(text); }
         elevenlabs-key-edited(text) => { root.settings-elevenlabs-key-edited(text); }
+        batch-refresh => { root.settings-batch-refresh(); }
+        batch-backend-changed(index) => { root.settings-batch-backend-changed(index); }
+        batch-agy-model-changed(index) => { root.settings-batch-agy-model-changed(index); }
+        batch-key-edited(text) => { root.settings-batch-key-edited(text); }
+        batch-gemini-model-changed(index) => { root.settings-batch-gemini-model-changed(index); }
+        batch-choose-cookies => { root.settings-batch-choose-cookies(); }
+        batch-clear-cookies => { root.settings-batch-clear-cookies(); }
+        batch-choose-folder => { root.settings-batch-choose-folder(); }
+        batch-concurrency-changed(index) => { root.settings-batch-concurrency-changed(index); }
+        batch-update-downloader => { root.settings-batch-update-downloader(); }
         server-enabled-changed(on) => { root.settings-server-enabled-changed(on); }
         server-host-edited(text) => { root.settings-server-host-edited(text); }
         server-port-edited(port) => { root.settings-server-port-edited(port); }

@@ -28,7 +28,7 @@ pub const EXIT_NEEDS_SOURCE: i32 = 2;
 
 /// The environment variable a Gemini key is read from when the settings
 /// have none.
-const GEMINI_KEY_VARIABLE: &str = "GEMINI_API_KEY";
+pub(crate) const GEMINI_KEY_VARIABLE: &str = "GEMINI_API_KEY";
 
 /// Set by the window's supervisor when it spawns a worker with a piped
 /// standard input it keeps open. The worker then treats the end of that

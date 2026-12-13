@@ -57,3 +57,8 @@ llvm-woa64                   https://github.com/llvm/llvm-project/releases/downl
 # bundles promise to start on. See scripts/ci/smoke-*.
 sde-win                      https://downloadmirror.intel.com/924984/sde-external-10.13.1-2026-07-28-win.tar.xz                    74e626ede09b0baa5011fc9e51b58627ea92c3fc0bae5fd7db34b490f335f651
 sde-lin                      https://downloadmirror.intel.com/924984/sde-external-10.13.1-2026-07-28-lin.tar.xz                    94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50
+
+# yt-dlp, the downloader PAO's batch tab runs from beside PAO.exe. The
+# official stable release's Windows x86_64 yt-dlp.exe; the digest is the one in
+# that release's SHA2-256SUMS. Bump: change the tag in the URL and the digest.
+ytdlp-win64                  https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp.exe                               ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5

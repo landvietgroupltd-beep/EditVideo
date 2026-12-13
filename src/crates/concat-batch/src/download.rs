@@ -300,6 +300,38 @@ fn cleanup(part: &Path) {
     }
 }
 
+/// Runs `yt-dlp -U`, which replaces the program with its newest release,
+/// and returns the last line it said: on success what it now is, on a
+/// failure why.
+pub fn ytdlp_update(program: &Path) -> Result<String, String> {
+    let mut command = Command::new(program);
+    command.arg("-U").stdin(Stdio::null());
+    no_window(&mut command);
+    let out = command
+        .output()
+        .map_err(|e| format!("could not start yt-dlp: {e}"))?;
+    let last = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty())
+            .map(str::to_owned)
+    };
+    let (first, second) = if out.status.success() {
+        (&out.stdout, &out.stderr)
+    } else {
+        (&out.stderr, &out.stdout)
+    };
+    let line = last(first)
+        .or_else(|| last(second))
+        .unwrap_or_else(|| out.status.to_string());
+    if out.status.success() {
+        Ok(line)
+    } else {
+        Err(line)
+    }
+}
+
 /// Where yt-dlp is: `CONCAT_YTDLP`, then `yt-dlp.exe` (or `yt-dlp`) beside
 /// the running app, then on `PATH`.
 pub fn ytdlp_program() -> Option<PathBuf> {
@@ -524,5 +556,33 @@ mod tests {
         fetch_url(&format!("http://127.0.0.1:{port}/v.mp4"), &out, &cancel).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"abc");
         assert!(!dir.path().join("v.mp4.part").exists());
+    }
+
+    #[test]
+    fn an_update_says_its_last_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let prog = fake(
+            dir.path(),
+            "@echo off\r\necho %*> \"%~dp0args.txt\"\r\necho Latest version: stable@2026.12.06\r\necho yt-dlp is up to date (stable@2026.12.06)\r\n\r\nexit /b 0\r\n",
+            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\necho 'Latest version: stable@2026.12.06'\necho 'yt-dlp is up to date (stable@2026.12.06)'\necho\nexit 0\n",
+        );
+        assert_eq!(
+            ytdlp_update(&prog).as_deref(),
+            Ok("yt-dlp is up to date (stable@2026.12.06)")
+        );
+        let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+        assert_eq!(args.trim(), "-U");
+    }
+
+    #[test]
+    fn a_failed_update_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let prog = fake(
+            dir.path(),
+            "@echo off\r\necho Current version: stable@2026.12.06\r\necho ERROR: Unable to write to yt-dlp.exe 1>&2\r\nexit /b 1\r\n",
+            "#!/bin/sh\necho 'Current version: stable@2026.12.06'\necho 'ERROR: Unable to write to yt-dlp' >&2\nexit 1\n",
+        );
+        let why = ytdlp_update(&prog).unwrap_err();
+        assert!(why.starts_with("ERROR: Unable to write"), "{why}");
     }
 }

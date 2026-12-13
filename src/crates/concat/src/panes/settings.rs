@@ -29,6 +29,7 @@ use crate::close_window;
 use crate::host::{on_ui, spawn_long};
 use crate::i18n::{self, t, tf};
 use crate::keymap;
+use crate::panes::batch_settings::{self, BatchSettings, BatchSettingsMsg};
 use crate::panes::{Msg, server_edit};
 use crate::platform;
 use crate::prefs;
@@ -87,6 +88,8 @@ pub enum SettingsMsg {
     AssistantPathEdited(String),
     /// The ElevenLabs API key, typed; empty takes its voices away.
     ElevenLabsKeyEdited(String),
+    /// The Batch page; see [`super::batch_settings`].
+    Batch(BatchSettingsMsg),
     /// The address half of where the server listens; the port is its own
     /// field, so a person types "127.0.0.1" and "7420" and never a colon.
     /// These four change the page's draft and nothing else.
@@ -289,6 +292,8 @@ pub struct SettingsPane {
     pub download_base: String,
     /// The ElevenLabs API key as typed.
     pub elevenlabs_key: String,
+    /// The Batch page.
+    pub batch: BatchSettings,
     /// Why the server is not running when the switch is on: the bind that
     /// failed. Empty while it runs, or is off.
     pub server_error: String,
@@ -359,6 +364,7 @@ impl SettingsPane {
                     .and_then(concat_host::secrets::unprotect)
                     .unwrap_or_default();
                 concat_speech::elevenlabs::set_key(&self.elevenlabs_key);
+                self.batch.restore(studio);
                 self.apply_server(studio);
                 self.refresh(studio);
             }
@@ -368,6 +374,9 @@ impl SettingsPane {
                 self.open = true;
                 if self.tab == SERVER_PAGE {
                     Self::ask_account(studio);
+                }
+                if self.tab == batch_settings::PAGE {
+                    self.batch.shown();
                 }
             }
             SettingsMsg::Close => {
@@ -397,6 +406,11 @@ impl SettingsPane {
                 // without a press; the button looks again.
                 if index == VERSION_PAGE && !self.checked {
                     self.check_updates();
+                }
+                // Batch looks for Antigravity and the key's models the
+                // first time it is opened, off the window's thread.
+                if index == batch_settings::PAGE && self.open {
+                    self.batch.shown();
                 }
             }
             SettingsMsg::ShortcutCapture(id) => self.capturing = Some(id),
@@ -550,6 +564,7 @@ impl SettingsPane {
                 studio.prefs.save(&studio.host.dirs);
                 self.refresh(studio);
             }
+            SettingsMsg::Batch(msg) => self.batch.update(msg, studio),
             SettingsMsg::DownloadBaseEdited(text) => {
                 let base = text.trim().to_owned();
                 // Each keystroke lands here, and a mirror's address can
@@ -1405,6 +1420,7 @@ impl SettingsPane {
             download_source: self.download_source as i32,
             download_base: self.download_base.as_str().into(),
             elevenlabs_key: self.elevenlabs_key.as_str().into(),
+            batch: self.batch.data(studio),
             server_enabled: studio.prefs.server.enabled,
             server_host: server_host.as_str().into(),
             server_port: self.server_draft.port(applied),

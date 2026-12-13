@@ -65,10 +65,40 @@ export struct ShortcutData {
     custom: bool,
 }
 
+/// The Batch page: where batch localize's AI comes from, and how its jobs
+/// run.
+export struct BatchSettingsData {
+    /// 0 automatic (Antigravity, then the API key), 1 Antigravity only,
+    /// 2 API key only
+    backend: int,
+    /// 0 not looked yet or looking, 1 found, 2 not found
+    agy-state: int,
+    /// "Còn 37% hạn mức tuần · 80% hạn mức 5 giờ", or looking
+    agy-status: string,
+    agy-models: [string],
+    agy-model: int,
+    /// the key as typed; the field shows dots
+    gemini-key: string,
+    /// said when no key is typed but GEMINI_API_KEY is set
+    gemini-key-note: string,
+    gemini-models: [string],
+    gemini-model: int,
+    /// loading, or why the models could not be listed
+    gemini-models-note: string,
+    /// the cookies file, or "" for none
+    cookies: string,
+    folder: string,
+    /// 1 to 6
+    concurrency: int,
+    updating: bool,
+    /// yt-dlp -U's last line
+    updater-status: string,
+}
+
 export struct SettingsData {
     open: bool,
     /// 0 General, 1 Appearance, 2 Transcriber, 3 Speech, 4 Remote, 5 About,
-    /// 6 Version, 7 Shortcuts
+    /// 6 Version, 7 Shortcuts, 8 Batch
     tab: int,
     language: int,
     /// what the log records: 0 errors only, 1 warnings, 2 normal, 3
@@ -98,6 +128,7 @@ export struct SettingsData {
     download-base: string,
     /// The ElevenLabs API key as typed, for its online Mongolian voices.
     elevenlabs-key: string,
+    batch: BatchSettingsData,
     /// the Concat API served on a socket while the window is open
     server-enabled: bool,
     /// the two halves of "127.0.0.1:7420", as typed: what is applied
@@ -714,6 +745,17 @@ export component SettingsDialog inherits Sheet {
     callback download-source-changed(index: int);
     callback download-base-edited(text: string);
     callback elevenlabs-key-edited(text: string);
+    /// The Batch page.
+    callback batch-refresh();
+    callback batch-backend-changed(index: int);
+    callback batch-agy-model-changed(index: int);
+    callback batch-key-edited(text: string);
+    callback batch-gemini-model-changed(index: int);
+    callback batch-choose-cookies();
+    callback batch-clear-cookies();
+    callback batch-choose-folder();
+    callback batch-concurrency-changed(index: int);
+    callback batch-update-downloader();
     callback server-enabled-changed(on: bool);
     callback server-host-edited(text: string);
     callback server-port-edited(port: int);
@@ -794,6 +836,8 @@ export component SettingsDialog inherits Sheet {
         {label: I18n.t("settings.shortcuts"), glyph: Glyph.keyboard, page: 7},
         {label: I18n.t("common.transcriber"), glyph: Glyph.waveform, page: 2},
         {label: I18n.t("common.speech"), glyph: Glyph.music, page: 3},
+        // Batch localize runs programs a desk has: Antigravity, yt-dlp.
+        {label: I18n.t("batch.settings.page"), glyph: Glyph.film, page: 8},
         {label: I18n.t("settings.automation"), glyph: Glyph.lock, page: 4},
         {label: I18n.t("settings.version"), glyph: Glyph.tag, page: 6},
         {label: I18n.t("settings.about"), glyph: Glyph.sparkle, page: 5},
@@ -1407,6 +1451,217 @@ export component SettingsDialog inherits Sheet {
                         technical: true;
                         secret: true;
                         edited(text) => { root.elevenlabs-key-edited(text); }
+                    }
+                }
+            }
+
+            // Batch localize: where its AI comes from (the person's
+            // Antigravity, on their Google account, first; a free-tier
+            // Gemini API key behind it), and how its jobs run. What has to
+            // be asked of a program or the network is asked off the
+            // window's thread and shows here when it answers.
+            if root.data.tab == 8 && !root.phone: VerticalLayout {
+                padding-top: 10px;
+
+                DialogSection {
+                    ruled: false;
+                    first: true;
+                    title: I18n.t("batch.settings.source");
+                    hint: I18n.t("batch.settings.sourceHint");
+                    choices: [
+                        I18n.t("batch.settings.auto"),
+                        I18n.t("batch.settings.agyOnly"),
+                        I18n.t("batch.settings.apiOnly"),
+                    ];
+                    choice: root.data.batch.backend;
+                    chose(index) => { root.batch-backend-changed(index); }
+                }
+
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("batch.settings.antigravity");
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: self.width / 2;
+                                background: root.data.batch.agy-state == 1 ? Theme.green
+                                    : root.data.batch.agy-state == 2 ? Theme.danger
+                                    : Theme.fg-dim;
+                            }
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.data.batch.agy-status;
+                            color: root.data.batch.agy-state == 2 ? Theme.danger : Theme.fg-muted;
+                            font-size: Theme.fs-prose;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        Button {
+                            label: I18n.t("batch.settings.refresh");
+                            clicked => { root.batch-refresh(); }
+                        }
+                    }
+
+                    if root.data.batch.agy-state == 2: Text {
+                        text: I18n.t("batch.settings.agyHelp");
+                        color: Theme.fg-muted;
+                        font-size: Theme.fs-prose;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: I18n.t("batch.settings.agyModel");
+                        color: Theme.fg-muted;
+                        font-size: Theme.fs-sm;
+                    }
+
+                    Select {
+                        options: root.data.batch.agy-models;
+                        current: root.data.batch.agy-model;
+                        changed(index) => { root.batch-agy-model-changed(index); }
+                    }
+                }
+
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("batch.settings.geminiKey");
+                    hint: I18n.t("batch.settings.geminiKeyHint");
+
+                    Field {
+                        value: root.data.batch.gemini-key;
+                        placeholder: I18n.t("batch.settings.geminiKeyPlaceholder");
+                        technical: true;
+                        secret: true;
+                        edited(text) => { root.batch-key-edited(text); }
+                    }
+
+                    if root.data.batch.gemini-key-note != "": Text {
+                        text: root.data.batch.gemini-key-note;
+                        color: Theme.green;
+                        font-size: Theme.fs-sm;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: I18n.t("batch.settings.geminiModel");
+                        color: Theme.fg-muted;
+                        font-size: Theme.fs-sm;
+                    }
+
+                    Select {
+                        options: root.data.batch.gemini-models;
+                        current: root.data.batch.gemini-model;
+                        changed(index) => { root.batch-gemini-model-changed(index); }
+                    }
+
+                    if root.data.batch.gemini-models-note != "": Text {
+                        text: root.data.batch.gemini-models-note;
+                        color: Theme.fg-muted;
+                        font-size: Theme.fs-sm;
+                        wrap: word-wrap;
+                    }
+                }
+
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("batch.settings.cookies");
+                    hint: I18n.t("batch.settings.cookiesHint");
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.data.batch.cookies != "" ? root.data.batch.cookies
+                                : I18n.t("batch.settings.none");
+                            color: Theme.fg-muted;
+                            font-family: Theme.font-technical;
+                            font-size: Theme.fs-sm;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if root.data.batch.cookies != "": Button {
+                            label: I18n.t("batch.settings.clear");
+                            ghost: true;
+                            clicked => { root.batch-clear-cookies(); }
+                        }
+
+                        Button {
+                            label: I18n.t("batch.settings.browse");
+                            clicked => { root.batch-choose-cookies(); }
+                        }
+                    }
+                }
+
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("batch.settings.folder");
+                    hint: I18n.t("batch.settings.folderHint");
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.data.batch.folder;
+                            color: Theme.fg-muted;
+                            font-family: Theme.font-technical;
+                            font-size: Theme.fs-sm;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Button {
+                            label: I18n.t("batch.settings.browse");
+                            clicked => { root.batch-choose-folder(); }
+                        }
+                    }
+                }
+
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("batch.settings.concurrency");
+                    hint: I18n.t("batch.settings.concurrencyHint");
+                    // Counts read the same in every language.
+                    choices: ["1", "2", "3", "4", "5", "6"];
+                    choice: root.data.batch.concurrency - 1;
+                    open: false;
+                    chose(index) => { root.batch-concurrency-changed(index); }
+                }
+
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("batch.settings.downloader");
+                    hint: I18n.t("batch.settings.downloaderHint");
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.data.batch.updater-status;
+                            color: Theme.fg-muted;
+                            font-family: Theme.font-technical;
+                            font-size: Theme.fs-sm;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        Button {
+                            label: I18n.t("batch.settings.update");
+                            enabled: !root.data.batch.updating;
+                            clicked => { root.batch-update-downloader(); }
+                        }
                     }
                 }
             }

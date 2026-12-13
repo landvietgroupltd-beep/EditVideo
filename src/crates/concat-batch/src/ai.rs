@@ -169,6 +169,9 @@ pub struct AgyAi {
     known: HashSet<String>,
     /// How long one answer may take before it is given up on.
     timeout: Duration,
+    /// The workspace was emptied of what an earlier, killed run of the
+    /// job left there.
+    wiped: bool,
 }
 
 /// Prompts longer than this go to the agent in a file, not on its command
@@ -192,7 +195,23 @@ impl AgyAi {
             serial: 0,
             known: HashSet::new(),
             timeout: Duration::from_secs(660),
+            wiped: false,
         }
+    }
+
+    /// Makes the workspace, emptied first on this backend's first use: a
+    /// job killed mid-run (a cancel from the window ends it with no
+    /// `finish`) leaves read-only copies there that a resumed run would
+    /// fail to write over.
+    fn ready(&mut self) -> std::io::Result<()> {
+        if !self.wiped {
+            self.wiped = true;
+            if self.workspace.exists() {
+                log::info!("clearing the Antigravity workspace an earlier run left");
+                remove_all(&self.workspace);
+            }
+        }
+        std::fs::create_dir_all(&self.workspace)
     }
 
     fn next(&mut self) -> u32 {
@@ -234,7 +253,7 @@ impl AgyAi {
         cancel: &AtomicBool,
     ) -> Result<String, GeminiError> {
         let io = |e: std::io::Error| GeminiError::Other(format!("Antigravity workspace: {e}"));
-        std::fs::create_dir_all(&self.workspace).map_err(io)?;
+        self.ready().map_err(io)?;
         let n = self.next();
         let names: Vec<&str> = files.iter().map(|f| f.id.as_str()).collect();
         let full = with_preamble(prompt, &names, schema.is_some());
@@ -306,7 +325,7 @@ impl Ai for AgyAi {
             return Err(GeminiError::Other("cancelled".into()));
         }
         let io = |e: std::io::Error| GeminiError::Other(format!("{}: {e}", path.display()));
-        std::fs::create_dir_all(&self.workspace).map_err(io)?;
+        self.ready().map_err(io)?;
         let n = self.next();
         let name = match path.extension().and_then(|e| e.to_str()) {
             Some(ext) => format!("file{n}.{ext}"),
@@ -606,6 +625,36 @@ pub fn agy_program() -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join(name))
         .find(|p| p.is_file())
+}
+
+/// How long `agy models` may take.
+const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The Gemini models `agy models` offers, by id; empty when there is no
+/// agy or it said nothing readable.
+pub fn agy_models() -> Vec<String> {
+    let Some(program) = agy_program() else {
+        return Vec::new();
+    };
+    let mut command = Command::new(program);
+    command.arg("models");
+    let never = AtomicBool::new(false);
+    match run_captured(&mut command, &never, MODELS_TIMEOUT) {
+        Ok((_, stdout, _)) => parse_models(&stdout),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Reads `agy models` lines like `gemini-4-carbon-medium\tGemini 4 Carbon
+/// (Medium)`: the Gemini models' ids, in its order. Its orchestrators and
+/// other makers' models are left out.
+pub fn parse_models(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.split('\t').next())
+        .map(str::trim)
+        .filter(|id| id.starts_with("gemini-") && !id.contains("orchestrator"))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// What `agy usage` says is left of the Gemini models' quota.
@@ -1635,5 +1684,49 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    /// A job killed mid-run leaves its read-only copies in the workspace;
+    /// the next run of the job starts from an empty one instead of failing
+    /// on them.
+    #[test]
+    fn a_workspace_left_by_a_killed_job_is_wiped_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prog = printing(tmp.path(), SUCCESS, 0);
+        let video = tmp.path().join("source.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let workspace = tmp.path().join("project/batch/agy");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let left = workspace.join("file1.mp4");
+        std::fs::write(&left, b"old").unwrap();
+        set_readonly(&left, true).unwrap();
+        let stale = workspace.join("schema-9.json");
+        std::fs::write(&stale, b"{}").unwrap();
+        set_readonly(&stale, true).unwrap();
+        let mut ai = agy(prog, &workspace);
+        let never = AtomicBool::new(false);
+        let file = ai.prepare(&video, "video/mp4", &never).unwrap();
+        assert_eq!(std::fs::read(workspace.join(&file.id)).unwrap(), b"video");
+        assert!(!stale.exists());
+        // Only the first use wipes: the job's own files stay.
+        let second = ai.prepare(&video, "video/mp4", &never).unwrap();
+        assert!(workspace.join(&file.id).exists());
+        assert!(workspace.join(&second.id).exists());
+        ai.finish();
+        assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn agy_models_lists_the_gemini_ids() {
+        let text = "gemini-4-neon-high\tGemini 4 Neon (High)\r\n\
+                    gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n\
+                    gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
+                    claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
+                    \n";
+        assert_eq!(
+            parse_models(text),
+            ["gemini-4-neon-high", "gemini-4-carbon-medium"]
+        );
+        assert!(parse_models("Fetching available models...\n").is_empty());
     }
 }

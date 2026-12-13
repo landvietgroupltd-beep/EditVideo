@@ -301,6 +301,14 @@ impl BatchPane {
         studio.session.as_ref().map(|s| s.path().to_owned())
     }
 
+    /// Settings › Batch changed: jobs added or started from now on follow
+    /// the preferences as they are.
+    pub fn apply_prefs(&mut self, prefs: &crate::prefs::Preferences) {
+        if let Some(supervisor) = &mut self.supervisor {
+            supervisor.apply_settings(crate::batch::JobSettings::from_prefs(prefs));
+        }
+    }
+
     /// One turn of the timer: the supervisor's tick, and the project of a
     /// tab that finished while it was the one shown opened in the editor.
     pub fn tick(&mut self, studio: &mut Studio) -> Redraw {
