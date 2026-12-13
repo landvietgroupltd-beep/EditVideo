@@ -16,11 +16,11 @@
 //! clip position is its block's middle, and offsets are measured from the
 //! frame's centre, positive right and down.
 
-use std::sync::OnceLock;
-
 use concat_project::commands::Command;
 use concat_project::model::{KeyEase, KeyProperty, TextAlign, TextStyle};
-use concat_text::{Align, Fonts, TitleStyle};
+use concat_text::{Align, TitleStyle};
+
+use crate::cover_fit;
 
 /// One translated caption to cover.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,13 +70,6 @@ pub struct MovingCover {
 
 /// Growth of the box on each side, as a share of its own size.
 const GROW: f64 = 0.04;
-/// The words' starting size as a share of the grown box's height.
-const FONT_START: f64 = 0.6;
-/// Each step down in size keeps this much of the last.
-const FONT_STEP: f64 = 0.9;
-/// The smallest size tried, a fraction of frame height (what the document
-/// clamps a title to anyway).
-const FONT_MIN: f64 = 0.01;
 /// The corner radius as a share of the box's height.
 const RADIUS: f64 = 0.2;
 /// Pieces of one caption whose times are this close, in seconds (two
@@ -98,9 +91,10 @@ fn grown(box_permille: [u16; 4]) -> (f64, f64, f64, f64) {
     )
 }
 
-/// `cover`'s look: a rounded plate the grown box's size in the box's
-/// colour, the words centred on it at the largest size that fits.
-fn style(cover: &Cover, frame_w: u32, frame_h: u32) -> TextStyle {
+/// `cover`'s look: a rounded plate the grown box's size, held inside the
+/// frame, in the box's colour, the words centred on it at the largest size
+/// that fits (see [`cover_fit`]); and whether the box had to grow for them.
+fn layout(cover: &Cover, frame_w: u32, frame_h: u32) -> (TextStyle, bool) {
     let (_, _, w, h) = grown(cover.box_permille);
     let mut style = TextStyle {
         content: cover.text.clone(),
@@ -108,38 +102,33 @@ fn style(cover: &Cover, frame_w: u32, frame_h: u32) -> TextStyle {
         align: TextAlign::Center,
         shadow: false,
         background: cover.bg.clone(),
-        background_radius: RADIUS * h,
-        max_width: w,
-        max_height: h,
-        font_size: FONT_START * h,
         ..TextStyle::default()
     };
-    while !fits(&style, frame_w, frame_h) {
-        if style.font_size * FONT_STEP < FONT_MIN {
-            log::warn!(
-                "cover words do not fit their box even at the smallest size ({} chars)",
-                cover.text.chars().count()
-            );
-            break;
-        }
-        style.font_size *= FONT_STEP;
-    }
-    style
+    let max_lines = cover.text_original.lines().count().max(1) + 1;
+    let fitted = cover_fit::fit(
+        &title_of(&style),
+        &cover.text,
+        max_lines,
+        (w, h),
+        (frame_w, frame_h),
+    );
+    style.content = fitted.content;
+    style.font_size = fitted.font_size;
+    style.max_width = fitted.width;
+    style.max_height = fitted.height;
+    style.background_radius = RADIUS * fitted.height.min(h);
+    (style, fitted.grew)
 }
 
-/// The faces the cover's words are measured in: the ones PAO carries,
-/// which hold the face a title is drawn in by default. Loaded once.
-fn fonts() -> &'static Fonts {
-    static FONTS: OnceLock<Fonts> = OnceLock::new();
-    FONTS.get_or_init(Fonts::bundled)
+/// `style`'s box centred `(offset_x, offset_y)` from the frame's centre,
+/// moved inside the frame.
+fn inside(offset: (f64, f64), style: &TextStyle, frame_w: u32, frame_h: u32) -> (f64, f64) {
+    cover_fit::inside(offset, style.max_width, style.max_height, frame_w, frame_h)
 }
 
-/// Whether `style`'s words fit its box at `frame_w` by `frame_h`: the
-/// painter, which the stage's box grips also go by, makes a sized box
-/// exactly its size unless the words are bigger. A style the painter
-/// cannot paint counts as fitting, so the size search ends.
-fn fits(style: &TextStyle, frame_w: u32, frame_h: u32) -> bool {
-    let title = TitleStyle {
+/// `style` as the painter takes it.
+fn title_of(style: &TextStyle) -> TitleStyle {
+    TitleStyle {
         content: style.display_content(),
         font_family: style.font_family.clone(),
         font_size: style.font_size,
@@ -165,17 +154,7 @@ fn fits(style: &TextStyle, frame_w: u32, frame_h: u32) -> bool {
         max_width: style.max_width,
         max_height: style.max_height,
         runs: Vec::new(),
-    };
-    let painted = match concat_text::render_frame(fonts(), &title, frame_w, frame_h) {
-        Ok(painted) => painted,
-        Err(error) => {
-            log::warn!("cannot measure a cover's words, keeping this size: {error}");
-            return true;
-        }
-    };
-    let room_w = (style.max_width * f64::from(frame_w)).ceil() + 1.0;
-    let room_h = (style.max_height * f64::from(frame_h)).ceil() + 1.0;
-    f64::from(painted.block_width) <= room_w && f64::from(painted.block_height) <= room_h
+    }
 }
 
 /// The title clip for `cover` with `style`, its centre at `offset_y`.
@@ -204,48 +183,62 @@ fn place(clip_id: String, offset_x: f64, offset_y: f64) -> Command {
 }
 
 /// The commands that place `cover`: the title clip, above the picture, and
-/// a closure that turns the clip's new id into its placement.
+/// a closure that turns the clip's new id into its placement, the box held
+/// inside the frame.
 pub fn commands(
     cover: &Cover,
     frame_w: u32,
     frame_h: u32,
 ) -> (Command, Box<dyn Fn(String) -> Command>) {
     let (cx, cy, _, _) = grown(cover.box_permille);
-    let (offset_x, offset_y) = (cx - 0.5, cy - 0.5);
+    let (style, _) = layout(cover, frame_w, frame_h);
+    let (offset_x, offset_y) = inside((cx - 0.5, cy - 0.5), &style, frame_w, frame_h);
     (
-        add(cover, style(cover, frame_w, frame_h), offset_y),
+        add(cover, style, offset_y),
         Box::new(move |clip_id| place(clip_id, offset_x, offset_y)),
     )
 }
 
+/// What places one [`MovingCover`].
+pub struct Placement {
+    /// The title clip, sized for the largest piece.
+    pub add: Command,
+    /// Turns the clip's new id into its placement at the first piece and,
+    /// when it moves, a key on `offset_x` and `offset_y` for each of
+    /// [`MovingCover::keys`]; every place held inside the frame.
+    pub then: Box<dyn Fn(String) -> Vec<Command>>,
+    /// Whether the box had to grow past the old words' for the new ones to
+    /// fit at a readable size: a person should look.
+    pub grew: bool,
+}
+
 impl MovingCover {
-    /// The commands that place this cover: the title clip, sized for the
-    /// largest piece, and a closure that turns the clip's new id into its
-    /// placement at the first piece and, when it moves, a key on
-    /// `offset_x` and `offset_y` for each of [`MovingCover::keys`].
-    pub fn commands(
-        &self,
-        frame_w: u32,
-        frame_h: u32,
-    ) -> (Command, Box<dyn Fn(String) -> Vec<Command>>) {
+    /// The commands that place this cover; see [`Placement`].
+    pub fn commands(&self, frame_w: u32, frame_h: u32) -> Placement {
         let (cx, cy, _, _) = grown(self.cover.box_permille);
-        let first = self.keys.first().copied().unwrap_or(CoverKey {
+        let (style, grew) = layout(&self.cover, frame_w, frame_h);
+        let held = |key: CoverKey| {
+            let (offset_x, offset_y) =
+                inside((key.offset_x, key.offset_y), &style, frame_w, frame_h);
+            CoverKey {
+                offset_x,
+                offset_y,
+                ..key
+            }
+        };
+        let first = held(self.keys.first().copied().unwrap_or(CoverKey {
             time: self.cover.start,
             offset_x: cx - 0.5,
             offset_y: cy - 0.5,
-        });
+        }));
         let span = self.cover.end - self.cover.start;
         let start = self.cover.start;
-        let keys = if self.keys.len() > 1 {
-            self.keys.clone()
+        let keys: Vec<CoverKey> = if self.keys.len() > 1 {
+            self.keys.iter().copied().map(held).collect()
         } else {
             Vec::new()
         };
-        let add = add(
-            &self.cover,
-            style(&self.cover, frame_w, frame_h),
-            first.offset_y,
-        );
+        let add = add(&self.cover, style, first.offset_y);
         let then = move |clip_id: String| {
             let mut out = vec![place(clip_id.clone(), first.offset_x, first.offset_y)];
             for key in &keys {
@@ -269,7 +262,11 @@ impl MovingCover {
             }
             out
         };
-        (add, Box::new(then))
+        Placement {
+            add,
+            then: Box::new(then),
+            grew,
+        }
     }
 }
 
@@ -389,13 +386,15 @@ mod tests {
 
     #[test]
     fn long_words_shrink_until_they_fit() {
-        let short = style(&cover("Sale", 0.0, 1.0, [300, 450, 400, 100]), 1080, 1920);
+        let (short, _) = layout(&cover("Sale", 0.0, 1.0, [300, 450, 400, 100]), 1080, 1920);
+        // One word starts at 60 % of the box's height and steps down at
+        // most once for the air around it.
         assert!(
-            (short.font_size - 0.6 * 0.1 * 1.08).abs() < 1e-9,
+            short.font_size <= 0.6 * 0.1 * 1.08 + 1e-12 && short.font_size > 0.5 * 0.1 * 1.08,
             "{}",
             short.font_size
         );
-        let long = style(
+        let (long, _) = layout(
             &cover(
                 "Order now and get free shipping on every bottle today",
                 0.0,
@@ -406,7 +405,111 @@ mod tests {
             1920,
         );
         assert!(long.font_size < short.font_size * 0.9, "{}", long.font_size);
-        assert!(fits(&long, 1080, 1920));
+        let (words_w, words_h) = words_size(&long, 1080, 1920);
+        assert!(f64::from(words_w) <= long.max_width * 1080.0);
+        assert!(f64::from(words_h) <= long.max_height * 1920.0);
+    }
+
+    /// The words of `style` as the painter lays them out, plate-less and
+    /// unboxed, at a `frame_w` by `frame_h` frame: their width and height
+    /// in pixels.
+    fn words_size(style: &TextStyle, frame_w: u32, frame_h: u32) -> (u32, u32) {
+        let mut bare = style.clone();
+        bare.background = String::new();
+        bare.max_width = 0.0;
+        bare.max_height = 0.0;
+        let title = title_of(&bare);
+        let painted =
+            concat_text::render_frame(cover_fit::fonts(), &title, frame_w, frame_h).unwrap();
+        (painted.block_width, painted.block_height)
+    }
+
+    /// The text clip `commands` adds for `c` and where it puts its centre.
+    fn placed(c: &Cover, frame_w: u32, frame_h: u32) -> (TextStyle, f64, f64) {
+        let (add, place) = commands(c, frame_w, frame_h);
+        let Command::AddTextClip {
+            style: Some(style), ..
+        } = add
+        else {
+            panic!("not a text clip: {add:?}");
+        };
+        let Command::SetClipTransform {
+            offset_x: Some(x),
+            offset_y: Some(y),
+            ..
+        } = place("c1".to_owned())
+        else {
+            panic!("not a placement");
+        };
+        (style, x, y)
+    }
+
+    /// Whether a box `w` by `h` (frame fractions) centred at `(x, y)` from
+    /// the frame's centre keeps 2 % of the frame's width clear of every
+    /// edge.
+    fn inside(x: f64, y: f64, w: f64, h: f64, frame_w: u32, frame_h: u32) -> bool {
+        let margin_y = 0.02 * f64::from(frame_w) / f64::from(frame_h);
+        x.abs() + w / 2.0 <= 0.5 - 0.02 + 1e-9 && y.abs() + h / 2.0 <= 0.5 - margin_y + 1e-9
+    }
+
+    #[test]
+    fn a_box_at_the_frames_edge_moves_inside_it() {
+        // 29e9: a full-width plate, and one that grows past the left edge.
+        for b in [[0, 701, 1000, 121], [25, 767, 950, 104], [930, 0, 70, 40]] {
+            let c = cover("Lose 3 kg in 7 days", 0.0, 1.9, b);
+            let (style, x, y) = placed(&c, 720, 1280);
+            assert!(
+                inside(x, y, style.max_width, style.max_height, 720, 1280),
+                "{b:?}: {x},{y} {}x{}",
+                style.max_width,
+                style.max_height
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_sentence_fits_a_narrow_box_at_a_readable_size() {
+        let text = "burns fat, penetrates deep at the cellular level";
+        for b in [[300, 700, 400, 60], [0, 701, 1000, 121]] {
+            let c = cover(text, 21.8, 25.8, b);
+            let (style, x, y) = placed(&c, 720, 1280);
+            assert!(
+                style.font_size >= 0.032 - 1e-9,
+                "{b:?}: {}",
+                style.font_size
+            );
+            assert!(
+                style.content.lines().count() <= 2,
+                "{b:?}: {:?}",
+                style.content
+            );
+            assert!(inside(x, y, style.max_width, style.max_height, 720, 1280));
+            // The words leave air inside the plate on every side.
+            let (words_w, words_h) = words_size(&style, 720, 1280);
+            let air = 0.1 * f64::from(b[3]) / 1000.0 * 1280.0;
+            assert!(
+                f64::from(words_w) + 2.0 * air <= style.max_width * 720.0,
+                "{b:?}: {words_w} px of words in {}",
+                style.max_width * 720.0
+            );
+            assert!(
+                f64::from(words_h) + 2.0 * air <= style.max_height * 1280.0,
+                "{b:?}: {words_h} px of words in {}",
+                style.max_height * 1280.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_wordless_cover_still_paints_its_plate() {
+        let c = cover("", 3.0, 4.0, [400, 400, 200, 100]);
+        let (style, _, _) = placed(&c, 1080, 1920);
+        assert_eq!(style.background, "#ffd400");
+        let title = title_of(&style);
+        let painted = concat_text::render_frame(cover_fit::fonts(), &title, 1080, 1920).unwrap();
+        let centre = ((painted.height / 2 * painted.width + painted.width / 2) * 4) as usize;
+        assert_eq!(&painted.rgba[centre..centre + 4], &[0xff, 0xd4, 0x00, 0xff]);
+        assert!(style.content.trim().is_empty(), "{:?}", style.content);
     }
 
     #[test]
@@ -430,8 +533,7 @@ mod tests {
             assert!((key.offset_y - y).abs() < 1e-9, "{key:?}");
         }
 
-        let (_, place) = one.commands(1080, 1920);
-        let placed = place("c3".to_owned());
+        let placed = (one.commands(1080, 1920).then)("c3".to_owned());
         assert!(matches!(placed[0], Command::SetClipTransform { .. }));
         let keys: Vec<(KeyProperty, f64, f64)> = placed[1..]
             .iter()
@@ -508,7 +610,7 @@ mod tests {
         ]);
         assert_eq!(moving.len(), 3, "{moving:?}");
         assert!(moving.iter().all(|m| m.keys.len() == 1));
-        let (_, place) = moving[0].commands(1080, 1920);
+        let place = moving[0].commands(1080, 1920).then;
         assert_eq!(place("c1".to_owned()).len(), 1, "no keys for one piece");
     }
 }

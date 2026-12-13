@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use concat_api::{Api, ExportSpec, JobState as ApiJobState, Reply, Request, Response};
 use concat_core::{Halt, Rational};
@@ -167,7 +167,14 @@ fn run_steps(spec: &JobSpec, env: &mut Env, report: &mut dyn FnMut(Progress)) ->
         } else {
             log::info!("job {}: {step:?}", spec.id);
             job.tell(step, 0.0, "starting");
-            match job.step(step) {
+            let began = Instant::now();
+            let done = job.step(step);
+            log::info!(
+                "job {}: {step:?} took {:.1} s",
+                spec.id,
+                began.elapsed().as_secs_f64()
+            );
+            match done {
                 Ok(()) => job.tell(step, 1.0, "done"),
                 Err(stop) => {
                     let state = match stop {
@@ -191,6 +198,10 @@ fn run_steps(spec: &JobSpec, env: &mut Env, report: &mut dyn FnMut(Progress)) ->
     for step in [Step::Voice, Step::Build, Step::Verify] {
         review.extend(job.kept_review(step));
     }
+    // The build and the check both place the covers and say the same of
+    // one that had to grow.
+    let mut seen = std::collections::HashSet::new();
+    review.retain(|note| seen.insert(note.clone()));
     if review.is_empty() {
         JobState::Done
     } else {
@@ -740,7 +751,8 @@ impl Job<'_> {
             &mut review,
         )?;
         self.tell(Step::Build, 0.8, "covering the old text");
-        let clips = place_covers(&mut self.env.api, &project, &covers, (width, height))?;
+        let (clips, grown) = place_covers(&mut self.env.api, &project, &covers, (width, height))?;
+        review.extend(grown);
         save(&mut self.env.api, &project)?;
         write_json(&self.file("covers.json"), &CoverFile { covers, clips })?;
         write_json(&self.file(Step::Build.file()), &ReviewFile { review })
@@ -821,6 +833,8 @@ impl Job<'_> {
         let draft = self.file("draft.mp4");
         let draft_height = even(f64::from(DRAFT_WIDTH) * f64::from(size.1) / f64::from(size.0));
         let mut review = Vec::new();
+        // What the last placing said of covers that had to grow.
+        let mut grown_notes = Vec::new();
         for round in 0..=VERIFY_ROUNDS {
             if self.cancelled() {
                 return Err(Stop::Cancelled);
@@ -837,7 +851,12 @@ impl Job<'_> {
                 crf: Some(28),
                 ..ExportSpec::default()
             };
+            let began = Instant::now();
             self.export_and_wait(spec, Step::Verify)?;
+            log::info!(
+                "verify round {round}: draft exported in {:.1} s",
+                began.elapsed().as_secs_f64()
+            );
             let ai = self.env.ai.name().to_owned();
             self.tell(
                 Step::Verify,
@@ -850,7 +869,12 @@ impl Job<'_> {
                 &[("text_language", &self.env.profile.gemini_text_language)],
             );
             let schema = analysis::texts_schema();
+            let began = Instant::now();
             let reply = self.ask_json(&prompt, std::slice::from_ref(&video), &schema)?;
+            log::info!(
+                "verify round {round}: {ai} answered in {:.1} s",
+                began.elapsed().as_secs_f64()
+            );
             let leftovers = leftovers(analysis::parse(reply, info.duration)?, round);
             if leftovers.is_empty() {
                 log::info!("no old text left after {round} round(s)");
@@ -865,6 +889,8 @@ impl Job<'_> {
                 break;
             }
             log::info!("{} leftover text(s) in round {round}", leftovers.len());
+            let began = Instant::now();
+            let placed_before = kept.covers.len();
             let mut grown = std::collections::BTreeSet::new();
             for fix in plan_fixes(&kept.covers, &leftovers) {
                 match fix {
@@ -910,6 +936,14 @@ impl Job<'_> {
                     }
                 }
             }
+            // A text found again near where a cover already is, within a
+            // second, is that cover's text moving: one moving cover.
+            let added: Vec<CoverEntry> = kept.covers.drain(placed_before..).collect();
+            for entry in added {
+                kept.covers.push(entry);
+                let at = kept.covers.len() - 1;
+                join_added(&mut kept.covers, at);
+            }
             let api = &mut self.env.api;
             apply(
                 api,
@@ -919,11 +953,16 @@ impl Job<'_> {
                     ripple: false,
                 },
             )?;
-            kept.clips = place_covers(api, &project, &kept.covers, size)?;
+            (kept.clips, grown_notes) = place_covers(api, &project, &kept.covers, size)?;
             save(api, &project)?;
             write_json(&covers_path, &kept)?;
+            log::info!(
+                "verify round {round}: covers fixed in {:.1} s",
+                began.elapsed().as_secs_f64()
+            );
         }
         let _ = std::fs::remove_file(&draft);
+        review.extend(grown_notes);
         write_json(&self.file(Step::Verify.file()), &ReviewFile { review })
     }
 
@@ -1313,6 +1352,12 @@ fn locate_text(
         return out;
     };
     let sampled = edges::sample_bg(&frame, t.box_permille);
+    if is_platform_mark(t) {
+        // No plate to find: the mark sits on the picture, which the cover
+        // takes the colour of.
+        out.bg_color = hex_of(sampled);
+        return out;
+    }
     let colours = given
         .into_iter()
         .chain([sampled])
@@ -1412,6 +1457,12 @@ fn entry_of(t: &ScreenText, start: f64, end: f64, text: String) -> CoverEntry {
     } else {
         "#ffffff".into()
     };
+    // A platform's mark is hidden, never translated.
+    let text = if is_platform_mark(t) {
+        String::new()
+    } else {
+        text
+    };
     CoverEntry {
         start,
         end,
@@ -1421,6 +1472,107 @@ fn entry_of(t: &ScreenText, start: f64, end: f64, text: String) -> CoverEntry {
         text,
         text_original: t.text_original.clone(),
     }
+}
+
+/// Video platforms and apps whose names show as watermarks, lower case.
+const PLATFORMS: &[&str] = &[
+    "快手",
+    "抖音",
+    "小红书",
+    "西瓜视频",
+    "视频号",
+    "剪映",
+    "kwai",
+    "kuaishou",
+    "tiktok",
+    "douyin",
+    "capcut",
+    "xiaohongshu",
+    "rednote",
+    "likee",
+    "snack video",
+    "instagram",
+    "youtube",
+    "facebook",
+    "reels",
+];
+
+/// Whether `t` is a platform's watermark or logo: words that are a
+/// platform's name, or a graphic of a few words that holds one (a handle
+/// beside the logo). A caption that only mentions an app is not one.
+fn is_platform_mark(t: &ScreenText) -> bool {
+    let words = t.text_original.trim().to_lowercase();
+    let words = words.trim_matches(|c: char| !c.is_alphanumeric());
+    if PLATFORMS.contains(&words) {
+        return true;
+    }
+    t.kind == TextKind::Graphic
+        && words.split_whitespace().count() <= 3
+        && PLATFORMS.iter().any(|name| words.contains(name))
+}
+
+/// How long apart, in seconds, two finds of one text may be and still be
+/// the same text moving.
+const MOVE_GAP: f64 = 1.0;
+/// Pieces of one moving text starting this close, in seconds, are one
+/// place: their boxes join.
+const MOVE_SAME_START: f64 = 0.07;
+
+/// Joins the cover at `added`, one the check just added, with the covers
+/// of the same words found near it within [`MOVE_GAP`]: a moving text the
+/// check saw in several places. Their pieces are chained in time, each
+/// ending where the next starts (pieces starting together joined into one
+/// box), so [`cover::merge_moving`] makes them one moving cover. The
+/// pieces go to the end of `covers`.
+fn join_added(covers: &mut Vec<CoverEntry>, added: usize) {
+    let same = |c: &CoverEntry| c.text_original.trim().to_lowercase();
+    let near = |a: &CoverEntry, b: &CoverEntry| {
+        let [ax, ay, aw, ah] = a.box_permille.map(f64::from);
+        let [bx, by, bw, bh] = b.box_permille.map(f64::from);
+        let reach = 2.0 * aw.max(ah).max(bw).max(bh);
+        same(a) == same(b)
+            && b.start - a.end <= MOVE_GAP
+            && a.start - b.end <= MOVE_GAP
+            && ((ax + aw / 2.0) - (bx + bw / 2.0)).abs() <= reach
+            && ((ay + ah / 2.0) - (by + bh / 2.0)).abs() <= reach
+    };
+    let mut group = vec![added];
+    let mut cursor = 0;
+    while cursor < group.len() {
+        let cur = group[cursor];
+        cursor += 1;
+        for i in 0..covers.len() {
+            if !group.contains(&i) && near(&covers[i], &covers[cur]) {
+                group.push(i);
+            }
+        }
+    }
+    group.sort_unstable();
+    if group.len() < 2 {
+        return;
+    }
+    let mut pieces: Vec<CoverEntry> = group.iter().rev().map(|&i| covers.remove(i)).collect();
+    pieces.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+    let end = pieces.iter().map(|p| p.end).fold(f64::MIN, f64::max);
+    let mut chained: Vec<CoverEntry> = Vec::new();
+    for piece in pieces {
+        match chained.last_mut() {
+            Some(last) if piece.start - last.start <= MOVE_SAME_START => {
+                last.box_permille = union(last.box_permille, piece.box_permille);
+            }
+            _ => chained.push(piece),
+        }
+    }
+    let first = chained[0].clone();
+    for i in 0..chained.len() {
+        let next = chained.get(i + 1).map_or(end, |n| n.start);
+        let piece = &mut chained[i];
+        piece.end = next;
+        piece.text_original = first.text_original.clone();
+        piece.text = first.text.clone();
+        piece.fg = first.fg.clone();
+    }
+    covers.extend(chained);
 }
 
 /// The covers for every translated text: each on the plate the source
@@ -1595,26 +1747,39 @@ fn text_of((i, c): (usize, &CoverEntry)) -> ScreenText {
 }
 
 /// Places `covers` as text clips, the pieces of a moving caption as one
-/// keyed clip; the clips' ids.
+/// keyed clip: the clips' ids, and a review note for each cover whose box
+/// had to grow for its words.
 fn place_covers(
     api: &mut Api,
     project: &str,
     covers: &[CoverEntry],
     (width, height): (u32, u32),
-) -> Result<Vec<String>, Stop> {
+) -> Result<(Vec<String>, Vec<String>), Stop> {
     let moving = cover::merge_moving(covers.iter().map(Cover::from).collect());
     let mut ids = Vec::with_capacity(moving.len());
+    let mut notes = Vec::new();
     for m in moving {
-        let (add, then) = m.commands(width, height);
-        let id = apply(api, project, add)?
+        let placement = m.commands(width, height);
+        if placement.grew {
+            log::info!(
+                "the cover at {:.2} s grew to fit {:?}",
+                m.cover.start,
+                m.cover.text
+            );
+            notes.push(format!(
+                "{} ô chữ đã nới cho vừa chữ mới",
+                mmss(m.cover.start)
+            ));
+        }
+        let id = apply(api, project, placement.add)?
             .created_id
             .ok_or("a cover was not placed".to_owned())?;
-        for command in then(id.clone()) {
+        for command in (placement.then)(id.clone()) {
             apply(api, project, command)?;
         }
         ids.push(id);
     }
-    Ok(ids)
+    Ok((ids, notes))
 }
 
 /// One request, its reply or the refusal's sentence.
@@ -2160,6 +2325,72 @@ mod tests {
 
     fn entry(start: f64, end: f64, b: [u16; 4]) -> CoverEntry {
         entry_of(&text("t1", start, end, b), start, end, "Hi".into())
+    }
+
+    /// f032's 快手: a platform's moving watermark.
+    fn mark(start: f64, end: f64, b: [u16; 4]) -> ScreenText {
+        let mut t = text("t6", start, end, b);
+        t.text_original = "快手".into();
+        t.kind = crate::analysis::TextKind::Graphic;
+        t.bg_color = "#1b1917".into();
+        t
+    }
+
+    #[test]
+    fn a_platform_mark_is_covered_without_words() {
+        let t = mark(3.0, 4.0, [650, 630, 46, 23]);
+        assert_eq!(entry_of(&t, 3.0, 4.0, "Kwai".into()).text, "");
+        for name in ["TikTok", "抖音", "CapCut", "小红书", "Kwai", "douyin"] {
+            let mut t = t.clone();
+            t.text_original = name.into();
+            assert_eq!(entry_of(&t, 3.0, 4.0, name.into()).text, "", "{name}");
+        }
+        // A caption that only mentions an app keeps its words.
+        let mut said = text("t1", 0.0, 1.0, [100, 700, 800, 80]);
+        said.text_original = "Mua trên TikTok Shop ngay".into();
+        assert_eq!(entry_of(&said, 0.0, 1.0, "Buy now".into()).text, "Buy now");
+    }
+
+    #[test]
+    fn added_pieces_of_one_mark_become_one_moving_cover() {
+        // What the f032 verify did: the build's cover, then two more at
+        // nearby places within a second.
+        let mut covers = vec![
+            entry(0.0, 1.0, [150, 725, 700, 69]),
+            entry_of(&mark(3.0, 4.0, [650, 630, 46, 23]), 3.0, 4.0, "Kwai".into()),
+        ];
+        for (start, end, b) in [
+            (2.5, 4.5, [617, 587, 53, 25]),
+            (3.0, 4.0, [603, 656, 54, 24]),
+        ] {
+            covers.push(entry_of(&mark(start, end, b), start, end, "Kwai".into()));
+            let added = covers.len() - 1;
+            join_added(&mut covers, added);
+        }
+        let moving = cover::merge_moving(covers.iter().map(Cover::from).collect());
+        let marks: Vec<_> = moving
+            .iter()
+            .filter(|m| m.cover.text_original == "快手")
+            .collect();
+        assert_eq!(marks.len(), 1, "{moving:#?}");
+        let one = marks[0];
+        assert_eq!((one.cover.start, one.cover.end), (2.5, 4.5));
+        assert!(one.keys.len() > 1, "{:?}", one.keys);
+        assert!(one.cover.text.is_empty());
+        // The caption elsewhere is left alone.
+        assert_eq!(moving.len(), 2);
+    }
+
+    #[test]
+    fn copies_of_a_caption_far_apart_are_not_joined() {
+        let mut covers = vec![entry(1.0, 3.0, [100, 100, 200, 60])];
+        covers.push(entry(1.0, 3.0, [100, 800, 200, 60]));
+        join_added(&mut covers, 1);
+        assert_eq!(covers.len(), 2);
+        assert_eq!(
+            cover::merge_moving(covers.iter().map(Cover::from).collect()).len(),
+            2
+        );
     }
 
     #[test]

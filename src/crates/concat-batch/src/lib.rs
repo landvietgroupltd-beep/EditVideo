@@ -7,6 +7,7 @@
 pub mod ai;
 pub mod analysis;
 pub mod cover;
+pub mod cover_fit;
 pub mod download;
 pub mod edges;
 pub mod fit;
