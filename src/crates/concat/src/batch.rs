@@ -149,6 +149,9 @@ pub struct JobSettings {
     /// Whether the jobs read every voice line in one take; off unless the
     /// settings turn it on.
     pub voice_single_take: bool,
+    /// Whether the jobs rewrite claims for Facebook ad policy; off unless the
+    /// settings turn it on.
+    pub ad_safe: bool,
 }
 
 impl JobSettings {
@@ -174,6 +177,7 @@ impl JobSettings {
             agy_model: named(&prefs.agy_model, DEFAULT_AGY_MODEL),
             verify: prefs.batch_verify,
             voice_single_take: prefs.batch_single_take,
+            ad_safe: prefs.batch_ad_safe,
         }
     }
 }
@@ -567,6 +571,7 @@ impl Supervisor {
             agy_model: self.settings.agy_model.clone(),
             verify: self.settings.verify,
             voice_single_take: self.settings.voice_single_take,
+            ad_safe: self.settings.ad_safe,
         };
         let folder = tab.project_dir.join("batch");
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -1016,6 +1021,7 @@ mod tests {
                 agy_model: DEFAULT_AGY_MODEL.into(),
                 verify: false,
                 voice_single_take: false,
+                ad_safe: false,
             },
         );
         let (program, args) = fake_worker();
@@ -1122,6 +1128,9 @@ mod tests {
         assert!(!defaults.voice_single_take);
         checking.batch_single_take = true;
         assert!(JobSettings::from_prefs(&checking).voice_single_take);
+        assert!(!defaults.ad_safe);
+        checking.batch_ad_safe = true;
+        assert!(JobSettings::from_prefs(&checking).ad_safe);
     }
 
     #[test]
@@ -1137,6 +1146,7 @@ mod tests {
             agy_model: "gemini-4-neon-low".into(),
             verify: true,
             voice_single_take: true,
+            ad_safe: true,
         });
         let second = s.add(links(1), "ph", Gender::Female, false);
         assert!(
@@ -1155,6 +1165,7 @@ mod tests {
         assert_eq!(spec.gemini_model, "gemini-3.5-flash");
         assert!(spec.verify);
         assert!(spec.voice_single_take);
+        assert!(spec.ad_safe);
         s.cancel(&first[0]);
     }
 

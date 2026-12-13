@@ -61,6 +61,11 @@ pub struct JobSpec {
     /// does not fit. Off by default, and for older job files.
     #[serde(default)]
     pub voice_single_take: bool,
+    /// Whether Script, Voice rewrites and Caption rewrite body/weight claims,
+    /// time promises, fake scarcity and phone-number prompts to fit Facebook
+    /// ad policy. Off by default, and for older job files.
+    #[serde(default)]
+    pub ad_safe: bool,
 }
 
 /// The Gemini API model a job uses when none is named: a Flash model the
@@ -213,6 +218,7 @@ mod tests {
                 agy_model: "gemini-4-carbon-low".into(),
                 verify: true,
                 voice_single_take: true,
+                ad_safe: true,
             };
             let text = serde_json::to_string(&spec).unwrap();
             assert_eq!(serde_json::from_str::<JobSpec>(&text).unwrap(), spec);
@@ -229,6 +235,7 @@ mod tests {
         assert_eq!(spec.gemini_model, "gemini-3.5-flash");
         assert!(!spec.verify);
         assert!(!spec.voice_single_take);
+        assert!(!spec.ad_safe);
     }
 
     /// A job file from before the choice does not re-check with the AI.

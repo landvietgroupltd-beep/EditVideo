@@ -2794,6 +2794,7 @@ mod tests {
             agy_model: "gemini-4-carbon-medium".into(),
             verify: false,
             voice_single_take: false,
+            ad_safe: false,
         }
     }
 

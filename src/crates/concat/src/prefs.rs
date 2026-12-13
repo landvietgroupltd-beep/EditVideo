@@ -260,6 +260,11 @@ pub struct Preferences {
     /// all its lines in one ElevenLabs call, so the accent never changes
     /// between lines. Off by default.
     pub batch_single_take: bool,
+    /// Settings › Batch's "Ad-safe mode (Facebook ad policy)": rewrites
+    /// unsafe health/body claims, time promises, fake scarcity and
+    /// phone-number prompts in voice, on-screen text and caption. Off by
+    /// default.
+    pub batch_ad_safe: bool,
     /// The Concat API on a socket while the window is open.
     #[serde(default)]
     pub server: ServerPrefs,

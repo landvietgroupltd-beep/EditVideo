@@ -75,6 +75,8 @@ pub enum BatchSettingsMsg {
     VerifyChanged(bool),
     /// One voice for the whole video switched on or off.
     SingleTakeChanged(bool),
+    /// Ad-safe mode (Facebook ad policy) switched on or off.
+    AdSafeChanged(bool),
     UpdateDownloader,
     /// `yt-dlp -U`'s last line, or why it failed.
     DownloaderUpdated(Result<String, String>),
@@ -301,6 +303,14 @@ impl BatchSettings {
                 studio.prefs.batch_single_take = on;
                 Self::save(studio);
             }
+            BatchSettingsMsg::AdSafeChanged(on) => {
+                log::info!(
+                    "settings: Batch ad-safe mode {}",
+                    if on { "on" } else { "off" }
+                );
+                studio.prefs.batch_ad_safe = on;
+                Self::save(studio);
+            }
             BatchSettingsMsg::UpdateDownloader => {
                 if self.updating {
                     return;
@@ -476,6 +486,7 @@ impl BatchSettings {
             concurrency: settings.concurrency as i32,
             verify: settings.verify,
             single_take: settings.voice_single_take,
+            ad_safe: settings.ad_safe,
             updating: self.updating,
             updater_status: self.updater_line.as_str().into(),
         }

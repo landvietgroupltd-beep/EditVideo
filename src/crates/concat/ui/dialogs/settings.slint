@@ -97,6 +97,8 @@ export struct BatchSettingsData {
     /// every voice line read in one take, so the accent never changes;
     /// off by default
     single-take: bool,
+    /// rewrite claims to fit Facebook ad policy; off by default
+    ad-safe: bool,
     updating: bool,
     /// yt-dlp -U's last line
     updater-status: string,
@@ -767,6 +769,7 @@ export component SettingsDialog inherits Sheet {
     callback batch-concurrency-changed(index: int);
     callback batch-verify-changed(on: bool);
     callback batch-single-take-changed(on: bool);
+    callback batch-ad-safe-changed(on: bool);
     callback batch-update-downloader();
     callback server-enabled-changed(on: bool);
     callback server-host-edited(text: string);
@@ -1683,6 +1686,18 @@ export component SettingsDialog inherits Sheet {
                     on: root.data.batch.single-take;
                     open: false;
                     switched(on) => { root.batch-single-take-changed(on); }
+                }
+
+                // Off by default: rewrites body/weight claims, time promises,
+                // fake scarcity and phone-number prompts for Facebook ad policy.
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("batch.settings.adSafe");
+                    hint: I18n.t("batch.settings.adSafeHint");
+                    switchable: true;
+                    on: root.data.batch.ad-safe;
+                    open: false;
+                    switched(on) => { root.batch-ad-safe-changed(on); }
                 }
 
                 DialogSection {

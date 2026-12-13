@@ -457,6 +457,7 @@ export component App inherits Window {
     callback settings-batch-concurrency-changed(index: int);
     callback settings-batch-verify-changed(on: bool);
     callback settings-batch-single-take-changed(on: bool);
+    callback settings-batch-ad-safe-changed(on: bool);
     callback settings-batch-update-downloader();
     callback settings-server-enabled-changed(on: bool);
     callback settings-server-host-edited(text: string);
@@ -1147,6 +1148,7 @@ export component App inherits Window {
         batch-concurrency-changed(index) => { root.settings-batch-concurrency-changed(index); }
         batch-verify-changed(on) => { root.settings-batch-verify-changed(on); }
         batch-single-take-changed(on) => { root.settings-batch-single-take-changed(on); }
+        batch-ad-safe-changed(on) => { root.settings-batch-ad-safe-changed(on); }
         batch-update-downloader => { root.settings-batch-update-downloader(); }
         server-enabled-changed(on) => { root.settings-server-enabled-changed(on); }
         server-host-edited(text) => { root.settings-server-host-edited(text); }
