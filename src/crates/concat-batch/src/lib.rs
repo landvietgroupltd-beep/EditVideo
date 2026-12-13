@@ -4,6 +4,7 @@
 //! Batch localize: language profiles, job files, Gemini's analysis and
 //! script, and the prompts behind them.
 
+pub mod adsafe;
 pub mod ai;
 pub mod analysis;
 pub mod cover;

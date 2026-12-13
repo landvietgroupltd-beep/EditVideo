@@ -34,6 +34,7 @@ use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::adsafe;
 use crate::ai::{Ai, AiFile};
 use crate::analysis::{self, Analysis, ScreenText, TextKind};
 use crate::cover::{self, Cover};
@@ -202,8 +203,24 @@ fn run_steps(spec: &JobSpec, env: &mut Env, report: &mut dyn FnMut(Progress)) ->
         }
         if step == Step::Script {
             match (job.analysis(), job.script()) {
-                (Ok(a), Ok(s)) => review.extend(currency_review(&a, &s)),
+                (Ok(a), Ok(s)) => {
+                    review.extend(currency_review(&a, &s));
+                    if spec.ad_safe {
+                        review.extend(adsafe_script_review(&a, &s));
+                    }
+                }
                 (Err(e), _) | (_, Err(e)) => return JobState::Failed(e),
+            }
+        }
+        if step == Step::Caption
+            && spec.ad_safe
+            && let (Ok(a), Ok(cap)) = (
+                job.analysis(),
+                std::fs::read_to_string(job.file(Step::Caption.file())),
+            )
+        {
+            for line in adsafe::offending_lines(&cap, &[&a.product]) {
+                review.push(adsafe::review_note(&line));
             }
         }
     }
@@ -588,7 +605,33 @@ impl Job<'_> {
         let reply = self.ask_json_fast(&prompt, &schema)?;
         let before_keeps: Vec<bool> = analysis.texts.iter().map(|t| t.keep).collect();
         let script = if self.spec.ad_safe {
-            script::parse_ad_safe(reply, &mut analysis)?
+            let first = script::parse_ad_safe(reply, &mut analysis)?;
+            let bad = adsafe_script_offenders(&analysis, &first);
+            if bad.is_empty() {
+                first
+            } else {
+                log::warn!(
+                    "ad-safe: {} offending line(s) in Script; retrying once",
+                    bad.len()
+                );
+                let retry_prompt = format!(
+                    "{prompt}\n\n## Correction required\nYour previous answer broke Facebook ad policy in these lines:\n{}\nRewrite those lines to be 100% policy-safe while keeping every other line compliant.",
+                    bad.join("\n")
+                );
+                let mut retry_analysis = self.analysis()?;
+                match self.ask_json_fast(&retry_prompt, &schema).and_then(|r| {
+                    script::parse_ad_safe(r, &mut retry_analysis).map_err(Stop::Failed)
+                }) {
+                    Ok(fixed) => {
+                        analysis = retry_analysis;
+                        fixed
+                    }
+                    Err(e) => {
+                        log::warn!("ad-safe: Script retry failed ({e:?}); keeping first answer");
+                        first
+                    }
+                }
+            }
         } else {
             script::parse(reply, &analysis)?
         };
@@ -1314,12 +1357,47 @@ impl Job<'_> {
                 ("script", &said),
             ],
         );
-        let env = &mut *self.env;
-        let text = env.ai.generate_text_fast(&prompt, &env.cancel);
-        if self.cancelled() {
-            return Err(Stop::Cancelled);
-        }
-        let text = text?;
+        let text = {
+            let env = &mut *self.env;
+            let first = env.ai.generate_text_fast(&prompt, &env.cancel);
+            if self.cancelled() {
+                return Err(Stop::Cancelled);
+            }
+            let first = first?;
+            if self.spec.ad_safe {
+                let bad = adsafe::offending_lines(&first, &[&analysis.product]);
+                if bad.is_empty() {
+                    first
+                } else {
+                    log::warn!(
+                        "ad-safe: {} offending line(s) in Caption; retrying once",
+                        bad.len()
+                    );
+                    let retry_prompt = format!(
+                        "{prompt}\n\n## Correction required\nYour previous post broke Facebook ad policy in these lines:\n{}\nRewrite the post cleanly without any banned claims, timeframes, fake scarcity, or phone-number prompts.",
+                        bad.iter()
+                            .map(|l| format!("- {l}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                    let env = &mut *self.env;
+                    let second = env.ai.generate_text_fast(&retry_prompt, &env.cancel);
+                    if self.cancelled() {
+                        return Err(Stop::Cancelled);
+                    }
+                    match second {
+                        Ok(fixed) if !fixed.trim().is_empty() => fixed,
+                        Ok(_) => first,
+                        Err(e) => {
+                            log::warn!("ad-safe: Caption retry failed ({e}); keeping first answer");
+                            first
+                        }
+                    }
+                }
+            } else {
+                first
+            }
+        };
         let text = text.trim();
         let exports = self.spec.project_dir.join("exports");
         std::fs::create_dir_all(&exports).map_err(|e| format!("{}: {e}", exports.display()))?;
@@ -1329,6 +1407,53 @@ impl Job<'_> {
         )?;
         write_file(&self.file(Step::Caption.file()), text.as_bytes())
     }
+}
+
+/// Offending lines in `script` for the one-shot ad-safe retry prompt.
+fn adsafe_script_offenders(analysis: &Analysis, script: &Script) -> Vec<String> {
+    let allow = [analysis.product.as_str()];
+    let mut bad = Vec::new();
+    for line in &script.voice {
+        let found = adsafe::hits(&line.text, &allow);
+        if !found.is_empty() {
+            bad.push(format!(
+                "- voice seg {}: {:?} (matched: {})",
+                line.seg,
+                line.text,
+                found.join(", ")
+            ));
+        }
+    }
+    for line in &script.texts {
+        let found = adsafe::hits(&line.text, &allow);
+        if !found.is_empty() {
+            bad.push(format!(
+                "- text {}: {:?} (matched: {})",
+                line.id,
+                line.text,
+                found.join(", ")
+            ));
+        }
+    }
+    bad
+}
+
+/// Review notes for any line in `script` that still hits a banned ad-policy
+/// pattern after the one-shot retry.
+fn adsafe_script_review(analysis: &Analysis, script: &Script) -> Vec<String> {
+    let allow = [analysis.product.as_str()];
+    let mut notes = Vec::new();
+    for line in &script.voice {
+        if !adsafe::hits(&line.text, &allow).is_empty() {
+            notes.push(adsafe::review_note(&line.text));
+        }
+    }
+    for line in &script.texts {
+        if !adsafe::hits(&line.text, &allow).is_empty() {
+            notes.push(adsafe::review_note(&line.text));
+        }
+    }
+    notes
 }
 
 /// `line` ending in a full stop (or its own `.`, `!`, `?` or `…`), so a
