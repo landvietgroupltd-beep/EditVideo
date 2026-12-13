@@ -1040,7 +1040,11 @@ impl Api {
         video: VideoSettings,
     ) -> Result<EditorView, ApiError> {
         self.not_the_window_s(location)?;
-        self.writable(location)?;
+        // What a create writes is the project's own folder, so that is what
+        // has to be under a root: a caller confined to one project folder
+        // may still make it in the folder above.
+        let folder = Path::new(location).join(projects::folder_name(name));
+        self.writable(&folder.to_string_lossy())?;
         let info = projects::create(
             location,
             name,
@@ -6644,6 +6648,25 @@ mod tests {
             name: "In".to_owned(),
             video: None,
         }));
+        // Confined to the project folder itself, the project is still made
+        // in the folder above it, and a sibling is not.
+        let own = scratch.path().join("jobs").join("Own");
+        std::fs::create_dir_all(&own).expect("own");
+        api.restrict_writes_to(vec![own.clone()]);
+        let jobs = scratch.path().join("jobs").to_string_lossy().into_owned();
+        ok(api.dispatch(Request::ProjectCreate {
+            location: jobs.clone(),
+            name: "Own".to_owned(),
+            video: None,
+        }));
+        let refused = err(api.dispatch(Request::ProjectCreate {
+            location: jobs,
+            name: "Other".to_owned(),
+            video: None,
+        }));
+        assert_eq!(refused.code, ErrorCode::Refused);
+        assert!(!scratch.path().join("jobs").join("Other").exists());
+        api.restrict_writes_to(vec![allowed.clone()]);
         let path = format!("{inside}/In");
         for output in [
             format!("{inside}/../elsewhere/frame.png"),
