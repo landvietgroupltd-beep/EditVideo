@@ -183,6 +183,8 @@
   "batch.settings.none": "None chosen",
   "batch.settings.page": "Batch",
   "batch.settings.refresh": "Refresh",
+  "batch.settings.singleTake": "One voice for the whole video",
+  "batch.settings.singleTakeHint": "Read every voice line in one take so the accent never changes between lines. Falls back to one read per line when the take does not fit the video.",
   "batch.settings.source": "Gemini source",
   "batch.settings.sourceHint": "Where batch jobs get Gemini from. Antigravity uses the Google account you signed in to it with; the API key is the free tier.",
   "batch.settings.textFiles": "Text file",

@@ -45,6 +45,7 @@ use crate::gemini::GeminiError;
 use crate::job::{Gender, JobSpec, JobState, Progress, Source, Step};
 use crate::lang::LanguageProfile;
 use crate::prompts;
+use crate::scene;
 use crate::script::{self, Script};
 use crate::wav;
 
@@ -107,10 +108,16 @@ const OUTPUT_WIDTH: u32 = 1080;
 const SCAN_WIDTH: u32 = 240;
 /// Frames the caption-edge search keeps decoded.
 const SCAN_CACHE: usize = 240;
-/// Review note suffixes produced while placing covers.
+/// Review notes produced while placing covers.
 const GROW_NOTE: &str = "ô chữ đã nới cho vừa chữ mới";
 const NO_ROOM_NOTE: &str = "ô chữ không đủ chỗ để nới";
 const UNMEASURED_NOTE: &str = "không đo được cỡ chữ trong ô";
+/// The voice may end this many seconds before the video without a note.
+const VOICE_GAP: f64 = 1.5;
+/// Width the scene-cut search decodes frames at.
+const CUT_WIDTH: u32 = 64;
+/// Plate luminance (0..255) over which the new words are dark.
+const LIGHT_PLATE: f64 = 150.0;
 /// The editor's files in a project folder that an earlier build left: the
 /// document and the copy kept as it was opened. Build removes them so it
 /// always starts from a new project (see [`Job::create_project`]).
@@ -252,10 +259,25 @@ struct Job<'a> {
 /// What `vo.json` holds.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct VoiceFile {
-    /// One per voice segment.
+    /// One per voice segment; with a single take, the take alone.
     lines: Vec<PlacedLine>,
     /// Lines that did not fit.
     review: Vec<String>,
+    /// With a single take: where each segment's line starts inside it,
+    /// as timeline seconds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    marks: Vec<LineMark>,
+}
+
+/// Where one line of a single take starts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct LineMark {
+    /// Index into the analysis' voice.
+    seg: usize,
+    /// Timeline second the line starts at.
+    start: f64,
+    /// What it says.
+    text: String,
 }
 
 /// One spoken line, read and fitted.
@@ -644,6 +666,12 @@ impl Job<'_> {
             language_code: &language,
             model_id: &model,
         };
+        if self.spec.voice_single_take {
+            if let Some(out) = self.single_take(&voice, &texts, &slots, duration)? {
+                return write_json(&self.file(Step::Voice.file()), &out);
+            }
+            log::info!("voice: the single take does not fit; reading line by line");
+        }
         let fitted = fit_lines(
             &mut JobLines {
                 job: &mut *self,
@@ -684,7 +712,73 @@ impl Job<'_> {
                 text: line.text,
             });
         }
+        out.review.extend(voice_gap_note(prev_end, duration));
         write_json(&self.file(Step::Voice.file()), &out)
+    }
+
+    /// Every line of `texts` read in one ElevenLabs call, so the accent
+    /// stays the same throughout, with each line's start found at the
+    /// pauses between them ([`wav::line_spans`]): the take as `vo/0.wav`
+    /// and a [`VoiceFile`] whose marks say where each line starts. `None`
+    /// when the lines cannot be told apart, or the take neither fits the
+    /// lines' windows nor ends inside the video ([`take_start`]).
+    fn single_take(
+        &mut self,
+        voice: &Voice,
+        texts: &[String],
+        slots: &[Slot],
+        duration: f64,
+    ) -> Result<Option<VoiceFile>, Stop> {
+        if texts.is_empty() {
+            return Ok(None);
+        }
+        let lines: Vec<String> = texts.iter().map(|t| sentence(t)).collect();
+        let joined = lines.join("\n\n");
+        self.tell(Step::Voice, 0.1, "reading every line in one take");
+        let mut samples = self.speak(&joined, voice, 1.0)?;
+        let rate = elevenlabs::SAMPLE_RATE;
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let Some(spans) = wav::line_spans(&samples, rate, &refs) else {
+            log::info!(
+                "voice: the single take's {} line(s) could not be told apart at its pauses",
+                lines.len()
+            );
+            return Ok(None);
+        };
+        let Some(start) = take_start(&spans, slots, duration) else {
+            return Ok(None);
+        };
+        // Nothing of the take runs past the video.
+        let room = ((duration - start).max(0.0) * f64::from(rate)) as usize;
+        samples.truncate(room);
+        let file = "vo/0.wav".to_owned();
+        write_file(&self.file(&file), &wav_bytes(&samples, rate))?;
+        let marks: Vec<LineMark> = spans
+            .iter()
+            .zip(lines)
+            .enumerate()
+            .map(|(seg, (span, text))| LineMark {
+                seg,
+                start: start + span.0,
+                text,
+            })
+            .collect();
+        log::info!(
+            "voice: one take of {:.1} s at {start:.2} s for {} line(s)",
+            samples.len() as f64 / f64::from(rate),
+            marks.len()
+        );
+        let spoken_end = spans.last().map_or(start, |s| start + s.1).min(duration);
+        Ok(Some(VoiceFile {
+            lines: vec![PlacedLine {
+                seg: 0,
+                start,
+                file,
+                text: joined,
+            }],
+            review: voice_gap_note(spoken_end, duration).into_iter().collect(),
+            marks,
+        }))
     }
 
     /// Sets the AI's voice times on the speech the separated voice stem
@@ -798,6 +892,7 @@ impl Job<'_> {
         self.create_project(video)?;
         self.tell(Step::Build, 0.1, "placing the video and music");
         let music = self.file(Step::Isolate.file());
+        fit_music(&music, info.duration)?;
         let voices: VoiceFile = read_json(&self.file(Step::Voice.file()))?;
         let api = &mut self.env.api;
         let video_media = import(api, &project, &source)?;
@@ -854,10 +949,12 @@ impl Job<'_> {
         let mut frames = FrameReader::open(&source, &info);
         let mut review: Vec<String> = duck_review.into_iter().collect();
         let cancel = &*self.env.cancel;
+        let cuts = scene_cuts(&source, &info, cancel);
         let covers = covers_for(
             &analysis,
             &script,
             &info,
+            &cuts,
             &mut |t| frame_unless_cancelled(&mut frames, cancel, t),
             cancel,
             &mut review,
@@ -1209,6 +1306,144 @@ impl Job<'_> {
         )?;
         write_file(&self.file(Step::Caption.file()), text.as_bytes())
     }
+}
+
+/// `line` ending in a full stop (or its own `.`, `!`, `?` or `…`), so a
+/// single take pauses after it.
+fn sentence(line: &str) -> String {
+    let line = line.trim();
+    if line.ends_with(['.', '!', '?', '…']) {
+        line.to_owned()
+    } else {
+        format!("{line}.")
+    }
+}
+
+/// Where a single take whose lines are said at `spans` (seconds into the
+/// take) starts on the timeline: its first line on the first slot. `None`
+/// when it is no use: its lines miss their windows (each must start no
+/// more than 0.3 s before its slot and end before the next slot starts)
+/// and its speech also runs past the video's end.
+fn take_start(spans: &[(f64, f64)], slots: &[Slot], duration: f64) -> Option<f64> {
+    let (first, last) = (spans.first()?, spans.last()?);
+    let start = (slots.first()?.start - first.0).max(0.0);
+    let fits = spans.len() == slots.len()
+        && spans.iter().zip(slots).all(|(span, slot)| {
+            let window_end = slot.end + slot.room_after;
+            start + span.0 >= slot.start - 0.3 && start + span.1 <= window_end + 0.05
+        });
+    let inside = start + last.1 <= duration;
+    if fits || inside {
+        Some(start)
+    } else {
+        log::info!(
+            "voice: the single take's lines miss their windows and its speech runs {:.1} s past the video",
+            start + last.1 - duration
+        );
+        None
+    }
+}
+
+/// The review note for a voice whose last line ends at `spoken_end`, more
+/// than [`VOICE_GAP`] before the video's `duration`: the video is not cut,
+/// a person decides.
+fn voice_gap_note(spoken_end: f64, duration: f64) -> Option<String> {
+    let gap = duration - spoken_end;
+    (gap > VOICE_GAP).then(|| {
+        format!(
+            "{} video dài hơn giọng {} giây",
+            mmss(spoken_end),
+            format!("{gap:.1}").replace('.', ",")
+        )
+    })
+}
+
+/// The colour the new words are set in on a plate of colour `bg`: dark on
+/// a light plate (luminance over [`LIGHT_PLATE`]), white otherwise.
+fn readable_on(bg: [u8; 3]) -> &'static str {
+    let luminance = 0.299 * f64::from(bg[0]) + 0.587 * f64::from(bg[1]) + 0.114 * f64::from(bg[2]);
+    if luminance > LIGHT_PLATE {
+        "#111111"
+    } else {
+        "#ffffff"
+    }
+}
+
+/// The scene cuts of `path`, read from small frames in order (see
+/// [`scene::cuts`]); none, logged, when it cannot be read.
+fn scene_cuts(path: &Path, info: &SourceInfo, cancel: &AtomicBool) -> Vec<f64> {
+    let width = CUT_WIDTH.min(info.width.max(2)) & !1;
+    let height = even(f64::from(width) * f64::from(info.height) / f64::from(info.width.max(1)));
+    let options = DecodeOptions::default().scaled_to(width, height);
+    let mut decoder = match Decoder::open(path, &options) {
+        Ok(decoder) => decoder,
+        Err(e) => {
+            log::warn!(
+                "cannot read the frames of {} for scene cuts: {e}",
+                path.display()
+            );
+            return Vec::new();
+        }
+    };
+    let began = Instant::now();
+    let fps = info.fps().max(1.0);
+    let mut count = 0_u64;
+    let frames = std::iter::from_fn(|| {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let frame = match decoder.next_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return None,
+            Err(e) => {
+                log::warn!("decoding a frame for scene cuts failed: {e}");
+                return None;
+            }
+        };
+        let time = decoder
+            .position()
+            .map_or(count as f64 / fps, |p| p.as_f64());
+        count += 1;
+        let rgb = if frame.bytes_per_pixel() == 4 {
+            frame
+                .pixels()
+                .chunks_exact(4)
+                .flat_map(|p| [p[0], p[1], p[2]])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some((
+            time,
+            edges::Frame {
+                width: frame.width(),
+                height: frame.height(),
+                rgb,
+            },
+        ))
+    });
+    let cuts = scene::cuts(frames);
+    log::info!(
+        "build: {} scene cut(s) in {count} frames, found in {:.1} s",
+        cuts.len(),
+        began.elapsed().as_secs_f64()
+    );
+    cuts
+}
+
+/// Makes the music stem at `music` last exactly `seconds`, padded with
+/// silence or cut: a stem a frame longer than the video made the export
+/// longer than the source, which the Export step refuses.
+fn fit_music(music: &Path, seconds: f64) -> Done {
+    let bytes = std::fs::read(music).map_err(|e| format!("{}: {e}", music.display()))?;
+    let Some(fitted) = wav::fit_length(&bytes, seconds) else {
+        return Ok(());
+    };
+    log::info!(
+        "build: the music lasted {:.3} s; made {seconds:.3} s to match the video",
+        wav::seconds_of(&bytes).unwrap_or(0.0)
+    );
+    write_file(music, &fitted)
 }
 
 /// Where a line that does not fit, `spoken` seconds long, starts. It is
@@ -1788,11 +2023,9 @@ fn refine_text(
 
 /// A located text's (see [`locate_text`]) cover.
 fn entry_of(t: &ScreenText, start: f64, end: f64, text: String) -> CoverEntry {
-    let fg = if rgb_of(&t.text_color).is_some() {
-        t.text_color.clone()
-    } else {
-        "#ffffff".into()
-    };
+    let bg = rgb_of(&t.bg_color).unwrap_or([0, 0, 0]);
+    // Readable on its plate whatever colour the old words were.
+    let fg = readable_on(bg).to_owned();
     // A platform's mark is hidden, never translated.
     let text = if is_platform_mark(t) {
         String::new()
@@ -1803,7 +2036,7 @@ fn entry_of(t: &ScreenText, start: f64, end: f64, text: String) -> CoverEntry {
         start,
         end,
         box_permille: t.box_permille,
-        bg: rgb_of(&t.bg_color).map_or_else(|| "#000000".into(), hex_of),
+        bg: hex_of(bg),
         fg,
         text,
         text_original: t.text_original.clone(),
@@ -2004,6 +2237,7 @@ fn covers_for(
     analysis: &Analysis,
     script: &Script,
     info: &SourceInfo,
+    cuts: &[f64],
     frames: &mut dyn FnMut(f64) -> Option<edges::Frame>,
     cancel: &AtomicBool,
     review: &mut Vec<String>,
@@ -2038,6 +2272,18 @@ fn covers_for(
         }
         let (lower, upper) = neighbour_bounds(t, slots.iter(), info.duration);
         let (start, end) = refine_text(frames, info.fps(), t, lower, upper);
+        // Onto the shot's own cuts: a plate never runs into the next shot.
+        let bg = rgb_of(&t.bg_color).unwrap_or([0, 0, 0]);
+        let (start, end) = scene::snap(
+            start,
+            end,
+            cuts,
+            lower,
+            upper,
+            info.fps(),
+            (t.start + t.end) / 2.0,
+            &mut |at| frames(at).is_some_and(|f| edges::box_present(&f, t.box_permille, bg)),
+        );
         if end - start < 0.5 / info.fps() {
             log::warn!(
                 "{} starts with another caption in its place; the other one is shown",
@@ -2547,6 +2793,7 @@ mod tests {
             ai_backend: AiBackend::ApiKey,
             agy_model: "gemini-4-carbon-medium".into(),
             verify: false,
+            voice_single_take: false,
         }
     }
 
@@ -3606,10 +3853,10 @@ mod tests {
         };
         let cancel = AtomicBool::new(true);
         let mut review = Vec::new();
-        let got = covers_for(&a, &s, &info, &mut |_| None, &cancel, &mut review);
+        let got = covers_for(&a, &s, &info, &[], &mut |_| None, &cancel, &mut review);
         assert!(matches!(got, Err(Stop::Cancelled)), "{got:?}");
         cancel.store(false, Ordering::Relaxed);
-        let got = covers_for(&a, &s, &info, &mut |_| None, &cancel, &mut review).unwrap();
+        let got = covers_for(&a, &s, &info, &[], &mut |_| None, &cancel, &mut review).unwrap();
         assert_eq!(got.len(), 1);
     }
 
@@ -3710,7 +3957,7 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let mut review = Vec::new();
-        covers_for(&a, &s, &info, &mut frames, &cancel, &mut review).unwrap()
+        covers_for(&a, &s, &info, &[], &mut frames, &cancel, &mut review).unwrap()
     }
 
     /// The covers' spans, for messages.
@@ -3747,5 +3994,101 @@ mod tests {
                 cover.box_permille
             );
         }
+    }
+
+    /// The first caption of f032 shows from 6.9 s; a scene cut at 6.6 s
+    /// pulls the cover's start back onto it, and the cover still ends on
+    /// the plate change at 10.8 s (no cut near).
+    #[test]
+    fn a_cover_starts_on_the_scene_cut_near_it() {
+        let duration = 22.633333;
+        let early = caption_frame(Some(EARLY));
+        let none = caption_frame(None);
+        let mut frames = |t: f64| {
+            (0.0..=duration).contains(&t).then(|| {
+                if (6.9..10.8).contains(&t) {
+                    early.clone()
+                } else {
+                    none.clone()
+                }
+            })
+        };
+        let mut a = analysis();
+        let mut t = text("t28", 6.9, 10.8, [40, 713, 920, 96]);
+        t.bg_color = "#166c0e".into();
+        a.texts = vec![t];
+        let s = Script {
+            voice: Vec::new(),
+            texts: vec![crate::script::TextLine {
+                id: "t28".into(),
+                text: "Peel and stick".into(),
+            }],
+        };
+        let info = SourceInfo {
+            width: 720,
+            height: 1280,
+            rate_num: 30,
+            rate_den: 1,
+            duration,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut review = Vec::new();
+        let plain = covers_for(&a, &s, &info, &[], &mut frames, &cancel, &mut review).unwrap();
+        let cut = covers_for(&a, &s, &info, &[6.6], &mut frames, &cancel, &mut review).unwrap();
+        assert!(plain[0].start > 6.7, "{:?}", spans(&plain));
+        assert!((cut[0].start - 6.6).abs() < 1e-9, "{:?}", spans(&cut));
+        assert!((cut[0].end - plain[0].end).abs() < 1e-9);
+    }
+
+    #[test]
+    fn words_are_dark_on_a_light_plate_and_white_on_a_dark_one() {
+        let on = |bg: &str| {
+            let mut t = text("t1", 0.0, 1.0, [100, 700, 800, 80]);
+            t.bg_color = bg.into();
+            t.text_color = "#ffffff".into();
+            entry_of(&t, 0.0, 1.0, "Hi".into()).fg
+        };
+        // A yellow banner and a white sticker: dark words.
+        assert_eq!(on("#f5d90a"), "#111111");
+        assert_eq!(on("#ffffff"), "#111111");
+        // A red banner, f032's green plate, black: white words.
+        assert_eq!(on("#c8102e"), "#ffffff");
+        assert_eq!(on("#166c0e"), "#ffffff");
+        assert_eq!(on("#000000"), "#ffffff");
+    }
+
+    #[test]
+    fn a_voice_that_ends_early_is_noted_and_not_cut() {
+        assert_eq!(voice_gap_note(30.0, 31.4), None);
+        assert_eq!(
+            voice_gap_note(33.2, 36.07).as_deref(),
+            Some("00:33 video dài hơn giọng 2,9 giây")
+        );
+    }
+
+    #[test]
+    fn a_single_take_is_used_when_it_fits_or_ends_inside_the_video() {
+        let slot = |start: f64, end: f64, next: f64| Slot {
+            start,
+            end,
+            room_after: next - end,
+        };
+        let slots = [
+            slot(0.5, 3.0, 3.4),
+            slot(3.4, 6.0, 6.5),
+            slot(6.5, 9.0, 12.0),
+        ];
+        // Lines said 0.2..2.6, 3.0..5.5, 6.1..8.4 into the take.
+        let fits = [(0.2, 2.6), (3.0, 5.5), (6.1, 8.4)];
+        assert_eq!(take_start(&fits, &slots, 12.0), Some(0.3));
+        // The lines drift off their windows, but the speech ends inside
+        // the video: still one take.
+        let drifts = [(0.2, 2.0), (2.1, 4.0), (4.1, 7.0)];
+        assert_eq!(take_start(&drifts, &slots, 12.0), Some(0.3));
+        // Off the windows and past the video's end: line by line.
+        let long = [(0.2, 4.0), (4.5, 9.0), (9.5, 13.0)];
+        assert_eq!(take_start(&long, &slots, 12.0), None);
+        assert_eq!(sentence("Order now"), "Order now.");
+        assert_eq!(sentence(" Libre ang delivery! "), "Libre ang delivery!");
     }
 }

@@ -55,6 +55,12 @@ pub struct JobSpec {
     /// written before there was a choice: the build's own review stands.
     #[serde(default)]
     pub verify: bool,
+    /// Whether the Voice step reads every line in one ElevenLabs call, so
+    /// the accent never changes between lines, and finds each line's start
+    /// from the pauses. It falls back to one read a line when the take
+    /// does not fit. Off by default, and for older job files.
+    #[serde(default)]
+    pub voice_single_take: bool,
 }
 
 /// The Gemini API model a job uses when none is named: a Flash model the
@@ -206,6 +212,7 @@ mod tests {
                 ai_backend: AiBackend::ApiKey,
                 agy_model: "gemini-4-carbon-low".into(),
                 verify: true,
+                voice_single_take: true,
             };
             let text = serde_json::to_string(&spec).unwrap();
             assert_eq!(serde_json::from_str::<JobSpec>(&text).unwrap(), spec);
@@ -221,6 +228,7 @@ mod tests {
         assert_eq!(spec.agy_model, "gemini-4-carbon-low");
         assert_eq!(spec.gemini_model, "gemini-3.5-flash");
         assert!(!spec.verify);
+        assert!(!spec.voice_single_take);
     }
 
     /// A job file from before the choice does not re-check with the AI.

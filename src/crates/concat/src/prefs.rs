@@ -256,6 +256,10 @@ pub struct Preferences {
     /// asks the AI what old text still shows. Off by default, since it
     /// adds minutes to every video.
     pub batch_verify: bool,
+    /// Settings › Batch's "One voice for the whole video": each job reads
+    /// all its lines in one ElevenLabs call, so the accent never changes
+    /// between lines. Off by default.
+    pub batch_single_take: bool,
     /// The Concat API on a socket while the window is open.
     #[serde(default)]
     pub server: ServerPrefs,

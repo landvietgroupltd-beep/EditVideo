@@ -16,5 +16,6 @@ pub mod job;
 pub mod lang;
 pub mod pipeline;
 pub mod prompts;
+pub mod scene;
 pub mod script;
 pub mod wav;

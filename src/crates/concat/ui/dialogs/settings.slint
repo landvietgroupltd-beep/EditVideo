@@ -94,6 +94,9 @@ export struct BatchSettingsData {
     /// each job re-checks its covers with the AI: a draft export and one
     /// more answer; off by default
     verify: bool,
+    /// every voice line read in one take, so the accent never changes;
+    /// off by default
+    single-take: bool,
     updating: bool,
     /// yt-dlp -U's last line
     updater-status: string,
@@ -763,6 +766,7 @@ export component SettingsDialog inherits Sheet {
     callback batch-choose-folder();
     callback batch-concurrency-changed(index: int);
     callback batch-verify-changed(on: bool);
+    callback batch-single-take-changed(on: bool);
     callback batch-update-downloader();
     callback server-enabled-changed(on: bool);
     callback server-host-edited(text: string);
@@ -1667,6 +1671,18 @@ export component SettingsDialog inherits Sheet {
                     on: root.data.batch.verify;
                     open: false;
                     switched(on) => { root.batch-verify-changed(on); }
+                }
+
+                // Off by default: one read of every line keeps one accent,
+                // and falls back to a read a line when the take does not fit.
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("batch.settings.singleTake");
+                    hint: I18n.t("batch.settings.singleTakeHint");
+                    switchable: true;
+                    on: root.data.batch.single-take;
+                    open: false;
+                    switched(on) => { root.batch-single-take-changed(on); }
                 }
 
                 DialogSection {

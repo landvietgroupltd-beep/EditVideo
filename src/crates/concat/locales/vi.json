@@ -183,6 +183,8 @@
   "batch.settings.none": "Chưa chọn",
   "batch.settings.page": "Dựng hàng loạt",
   "batch.settings.refresh": "Làm mới",
+  "batch.settings.singleTake": "Một giọng liền cho cả video",
+  "batch.settings.singleTakeHint": "Đọc tất cả lời thoại trong một lần để giọng không đổi giữa các câu. Nếu bản đọc không vừa video thì PAO đọc từng câu như cũ.",
   "batch.settings.source": "Nguồn Gemini",
   "batch.settings.sourceHint": "Nơi các video dựng hàng loạt lấy Gemini. Antigravity dùng tài khoản Google bạn đã đăng nhập; API key là gói miễn phí.",
   "batch.settings.textFiles": "Tệp văn bản",

@@ -146,6 +146,9 @@ pub struct JobSettings {
     /// Whether the jobs re-check their covers with the AI (a draft export
     /// and one more answer); off unless the settings turn it on.
     pub verify: bool,
+    /// Whether the jobs read every voice line in one take; off unless the
+    /// settings turn it on.
+    pub voice_single_take: bool,
 }
 
 impl JobSettings {
@@ -170,6 +173,7 @@ impl JobSettings {
             gemini_model: named(&prefs.gemini_model, DEFAULT_GEMINI_MODEL),
             agy_model: named(&prefs.agy_model, DEFAULT_AGY_MODEL),
             verify: prefs.batch_verify,
+            voice_single_take: prefs.batch_single_take,
         }
     }
 }
@@ -562,6 +566,7 @@ impl Supervisor {
             ai_backend: self.settings.ai_backend,
             agy_model: self.settings.agy_model.clone(),
             verify: self.settings.verify,
+            voice_single_take: self.settings.voice_single_take,
         };
         let folder = tab.project_dir.join("batch");
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -947,6 +952,7 @@ mod tests {
                 gemini_model: "gemini-2.5-pro".into(),
                 agy_model: DEFAULT_AGY_MODEL.into(),
                 verify: false,
+                voice_single_take: false,
             },
         );
         let (program, args) = fake_worker();
@@ -1050,6 +1056,9 @@ mod tests {
         let mut checking = Preferences::default();
         checking.batch_verify = true;
         assert!(JobSettings::from_prefs(&checking).verify);
+        assert!(!defaults.voice_single_take);
+        checking.batch_single_take = true;
+        assert!(JobSettings::from_prefs(&checking).voice_single_take);
     }
 
     #[test]
@@ -1064,6 +1073,7 @@ mod tests {
             gemini_model: "gemini-3.5-flash".into(),
             agy_model: "gemini-4-neon-low".into(),
             verify: true,
+            voice_single_take: true,
         });
         let second = s.add(links(1), "ph", Gender::Female, false);
         assert!(
@@ -1081,6 +1091,7 @@ mod tests {
         assert_eq!(spec.agy_model, "gemini-4-neon-low");
         assert_eq!(spec.gemini_model, "gemini-3.5-flash");
         assert!(spec.verify);
+        assert!(spec.voice_single_take);
         s.cancel(&first[0]);
     }
 

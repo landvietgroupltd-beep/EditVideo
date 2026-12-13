@@ -73,6 +73,8 @@ pub enum BatchSettingsMsg {
     ConcurrencyChanged(i32),
     /// The AI re-check switched on or off.
     VerifyChanged(bool),
+    /// One voice for the whole video switched on or off.
+    SingleTakeChanged(bool),
     UpdateDownloader,
     /// `yt-dlp -U`'s last line, or why it failed.
     DownloaderUpdated(Result<String, String>),
@@ -291,6 +293,14 @@ impl BatchSettings {
                 studio.prefs.batch_verify = on;
                 Self::save(studio);
             }
+            BatchSettingsMsg::SingleTakeChanged(on) => {
+                log::info!(
+                    "settings: Batch one voice for the whole video {}",
+                    if on { "on" } else { "off" }
+                );
+                studio.prefs.batch_single_take = on;
+                Self::save(studio);
+            }
             BatchSettingsMsg::UpdateDownloader => {
                 if self.updating {
                     return;
@@ -465,6 +475,7 @@ impl BatchSettings {
             folder: settings.root.display().to_string().into(),
             concurrency: settings.concurrency as i32,
             verify: settings.verify,
+            single_take: settings.voice_single_take,
             updating: self.updating,
             updater_status: self.updater_line.as_str().into(),
         }

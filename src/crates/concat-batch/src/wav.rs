@@ -152,6 +152,157 @@ pub fn align_voice(
     out
 }
 
+/// `wav`, a RIFF/WAVE file, padded with silence or cut so its sound lasts
+/// `seconds`; `None` when it is within a sample frame already, or is not a
+/// WAV this understands. Chunks after the sound are dropped.
+pub fn fit_length(wav: &[u8], seconds: f64) -> Option<Vec<u8>> {
+    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" || !seconds.is_finite() {
+        return None;
+    }
+    let mut at = 12;
+    let mut format: Option<(u32, u16)> = None;
+    while at + 8 <= wav.len() {
+        let id = &wav[at..at + 4];
+        let size = u32::from_le_bytes(wav[at + 4..at + 8].try_into().ok()?) as usize;
+        let body = at + 8;
+        if id == b"fmt " && body + 16 <= wav.len() {
+            let rate = u32::from_le_bytes(wav[body + 4..body + 8].try_into().ok()?);
+            let align = u16::from_le_bytes(wav[body + 12..body + 14].try_into().ok()?);
+            format = Some((rate, align));
+        } else if id == b"data" {
+            let (rate, align) = format?;
+            if rate == 0 || align == 0 {
+                return None;
+            }
+            let align = usize::from(align);
+            let have = size.min(wav.len() - body) / align * align;
+            let want = (seconds.max(0.0) * f64::from(rate)).round() as usize * align;
+            if have.abs_diff(want) <= align {
+                return None;
+            }
+            let mut out = Vec::with_capacity(body + want);
+            out.extend_from_slice(&wav[..body]);
+            out.extend_from_slice(&wav[body..body + have.min(want)]);
+            out.resize(body + want, 0);
+            out[at + 4..at + 8].copy_from_slice(&(want as u32).to_le_bytes());
+            let riff = (out.len() - 8) as u32;
+            out[4..8].copy_from_slice(&riff.to_le_bytes());
+            return Some(out);
+        }
+        at = body + size + (size & 1);
+    }
+    None
+}
+
+/// Seconds of sound in `wav`, a RIFF/WAVE file; `None` when it is not one.
+pub fn seconds_of(wav: &[u8]) -> Option<f64> {
+    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut at = 12;
+    let mut format: Option<(u32, u16)> = None;
+    while at + 8 <= wav.len() {
+        let size = u32::from_le_bytes(wav[at + 4..at + 8].try_into().ok()?) as usize;
+        let body = at + 8;
+        match &wav[at..at + 4] {
+            b"fmt " if body + 16 <= wav.len() => {
+                let rate = u32::from_le_bytes(wav[body + 4..body + 8].try_into().ok()?);
+                let align = u16::from_le_bytes(wav[body + 12..body + 14].try_into().ok()?);
+                format = Some((rate, align));
+            }
+            b"data" => {
+                let (rate, align) = format?;
+                if rate == 0 || align == 0 {
+                    return None;
+                }
+                let frames = size.min(wav.len() - body) / usize::from(align);
+                return Some(frames as f64 / f64::from(rate));
+            }
+            _ => {}
+        }
+        at = body + size + (size & 1);
+    }
+    None
+}
+
+/// Level under which a 10 ms window is silence: -30 dBFS.
+const SILENCE: f32 = 0.031_622_8;
+/// The shortest pause, in seconds, that can part two lines.
+const MIN_PAUSE: f64 = 0.12;
+/// The window the level is measured over, in seconds.
+const WINDOW: f64 = 0.01;
+
+/// Where each of `lines` is said in `samples`, one read of all of them in
+/// order at `rate`: `(start, end)` seconds per line, the lines parted at
+/// pauses (under -30 dBFS for at least 0.12 s, as ffmpeg's `silencedetect
+/// -30dB d=0.12` finds them). The pauses kept are those nearest where the
+/// lines' share of the words puts each change. `None` when there are fewer
+/// pauses than changes, or no sound.
+pub fn line_spans(samples: &[f32], rate: u32, lines: &[&str]) -> Option<Vec<(f64, f64)>> {
+    if lines.is_empty() || rate == 0 {
+        return None;
+    }
+    let step = ((f64::from(rate) * WINDOW).round() as usize).max(1);
+    let loud: Vec<bool> = samples
+        .chunks(step)
+        .map(|w| {
+            let power = w.iter().map(|s| s * s).sum::<f32>() / w.len() as f32;
+            power.sqrt() >= SILENCE
+        })
+        .collect();
+    let first = loud.iter().position(|&l| l)?;
+    let last = loud.iter().rposition(|&l| l)?;
+    let at = |i: usize| i as f64 * step as f64 / f64::from(rate);
+    let (speech_start, speech_end) = (at(first), at(last + 1));
+    // Pauses inside the speech, as (start, end).
+    let mut pauses = Vec::new();
+    let mut i = first;
+    while i <= last {
+        if loud[i] {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        while i <= last && !loud[i] {
+            i += 1;
+        }
+        if at(i) - at(from) >= MIN_PAUSE {
+            pauses.push((at(from), at(i)));
+        }
+    }
+    let changes = lines.len() - 1;
+    if pauses.len() < changes {
+        return None;
+    }
+    let weight = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count().max(1) as f64;
+    let total: f64 = lines.iter().map(|l| weight(l)).sum();
+    let mut chosen: Vec<(f64, f64)> = Vec::with_capacity(changes);
+    let mut next = 0;
+    let mut said = 0.0;
+    for (j, line) in lines.iter().take(changes).enumerate() {
+        said += weight(line);
+        let expected = speech_start + (speech_end - speech_start) * said / total;
+        // Leave enough pauses for the changes still to come.
+        let last_usable = pauses.len() - (changes - j);
+        let pick = (next..=last_usable).min_by(|&a, &b| {
+            let mid = |p: (f64, f64)| (p.0 + p.1) / 2.0;
+            (mid(pauses[a]) - expected)
+                .abs()
+                .total_cmp(&(mid(pauses[b]) - expected).abs())
+        })?;
+        chosen.push(pauses[pick]);
+        next = pick + 1;
+    }
+    let mut spans = Vec::with_capacity(lines.len());
+    let mut from = speech_start;
+    for pause in &chosen {
+        spans.push((from, pause.0));
+        from = pause.1;
+    }
+    spans.push((from, speech_end));
+    Some(spans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +392,100 @@ mod tests {
         let tight = align_voice(&[(0.0, 5.0), (3.0, 4.0)], &[(0.0, 4.5), (3.1, 3.9)], 4.2);
         assert!(tight[0].1 <= tight[1].0 + 1e-9, "{tight:?}");
         assert!(tight[1].1 <= 4.2 + 1e-9, "{tight:?}");
+    }
+
+    fn wav(rate: u32, channels: u16, frames: usize) -> Vec<u8> {
+        let align = 2 * channels;
+        let data = frames * usize::from(align);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * u32::from(align)).to_le_bytes());
+        out.extend_from_slice(&align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data as u32).to_le_bytes());
+        out.extend(std::iter::repeat_n(7u8, data));
+        out
+    }
+
+    #[test]
+    fn music_longer_than_the_video_is_cut_to_it() {
+        // 37.0 s of stereo at 44.1 kHz for a 36.071 s video.
+        let long = wav(44_100, 2, 44_100 * 37);
+        let fitted = fit_length(&long, 36.071).expect("fitted");
+        let secs = seconds_of(&fitted).unwrap();
+        assert!((secs - 36.071).abs() < 1.0 / 44_100.0 + 1e-9, "{secs}");
+        assert_eq!(
+            u32::from_le_bytes(fitted[4..8].try_into().unwrap()) as usize,
+            fitted.len() - 8
+        );
+        // The sound kept is the sound that was there.
+        assert!(fitted[44..].iter().all(|&b| b == 7));
+    }
+
+    #[test]
+    fn music_shorter_than_the_video_is_padded_with_silence() {
+        let short = wav(48_000, 1, 48_000 * 2);
+        let fitted = fit_length(&short, 2.5).expect("fitted");
+        assert!((seconds_of(&fitted).unwrap() - 2.5).abs() < 1e-6);
+        assert!(fitted[44 + 48_000 * 2 * 2..].iter().all(|&b| b == 0));
+        // Already right: nothing to do.
+        assert!(fit_length(&fitted, 2.5).is_none());
+        assert!(fit_length(b"not a wav file", 1.0).is_none());
+    }
+
+    fn tone(seconds: f64, rate: u32) -> Vec<f32> {
+        (0..(seconds * f64::from(rate)) as usize)
+            .map(|i| 0.5 * (i as f32 * 0.05).sin())
+            .collect()
+    }
+
+    fn quiet(seconds: f64, rate: u32) -> Vec<f32> {
+        vec![0.0; (seconds * f64::from(rate)) as usize]
+    }
+
+    #[test]
+    fn lines_are_found_at_the_pauses_between_them() {
+        let rate = 24_000;
+        // 0.3 s lead-in, line 1 (2 s), pause 0.4, line 2 (1 s), a short
+        // breath 0.05 inside it, line 3 (1.5 s), pause 0.3.
+        let mut s = quiet(0.3, rate);
+        s.extend(tone(2.0, rate));
+        s.extend(quiet(0.4, rate));
+        s.extend(tone(0.5, rate));
+        s.extend(quiet(0.05, rate));
+        s.extend(tone(0.5, rate));
+        s.extend(quiet(0.3, rate));
+        s.extend(tone(1.5, rate));
+        s.extend(quiet(0.3, rate));
+        let lines = [
+            "Twenty characters a line.",
+            "Ten chars.",
+            "Fifteen chars here.",
+        ];
+        let spans = line_spans(&s, rate, &lines).expect("spans");
+        assert_eq!(spans.len(), 3);
+        let near = |a: f64, b: f64| (a - b).abs() < 0.03;
+        assert!(near(spans[0].0, 0.3), "{spans:?}");
+        assert!(near(spans[0].1, 2.3), "{spans:?}");
+        assert!(near(spans[1].0, 2.7), "{spans:?}");
+        assert!(near(spans[1].1, 3.75), "{spans:?}");
+        assert!(near(spans[2].0, 4.05), "{spans:?}");
+        assert!(near(spans[2].1, 5.55), "{spans:?}");
+    }
+
+    #[test]
+    fn too_few_pauses_is_no_answer() {
+        let rate = 24_000;
+        let s = tone(3.0, rate);
+        assert!(line_spans(&s, rate, &["one", "two"]).is_none());
+        assert_eq!(line_spans(&s, rate, &["one"]).unwrap().len(), 1);
+        assert!(line_spans(&quiet(1.0, rate), rate, &["one"]).is_none());
     }
 }
