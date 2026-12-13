@@ -36,3 +36,19 @@ Timings are the worker's `Analyze took` line, E:\PAO\PAO.exe as built before thi
 3. **Music length.** Build makes `batch/music.wav` exactly the source's length before placing it (pads with silence or cuts; `wav::fit_length`), so Export no longer fails with "the export lasts 37.000 s, the source 36.071 s". Tests: `music_longer_than_the_video_is_cut_to_it`, `music_shorter_than_the_video_is_padded_with_silence`.
 4. **Voice ending early.** After Voice, when the last line ends more than 1.5 s before the video, the review gets "`mm:ss` video dài hơn giọng X,X giây" (the video is not cut). Decision: the note starts with the time the voice ends, like the other notes, and uses a decimal comma. Test: `a_voice_that_ends_early_is_noted_and_not_cut`.
 5. **One voice for the whole video** (`voice_single_take`, JobSpec field, default false; Settings › Dựng hàng loạt › "Một giọng liền cho cả video", saved as `batchSingleTake`). When on, Voice reads all lines (each ending in a full stop) in one ElevenLabs call, finds the lines at the pauses (`wav::line_spans`: under -30 dBFS for ≥ 0.12 s, the pauses nearest where each line's share of the characters puts the change), writes `vo/0.wav` and a `vo.json` with one clip and `marks` (each line's start). It is used when every line starts no more than 0.3 s before its slot and ends before the next slot starts, or when the take's speech ends inside the video; otherwise, or when the lines cannot be told apart, it falls back to the old per-line read. Build is unchanged (it places the one clip). Tests: `lines_are_found_at_the_pauses_between_them`, `too_few_pauses_is_no_answer`, `a_single_take_is_used_when_it_fits_or_ends_inside_the_video`, and the settings/supervisor tests in `concat`.
+
+## Task 3 — RAM measurement (3 jobs in a row with GUI open)
+
+Ran 3 copied reference jobs in a row (`ram-1` = `f032`, `ram-2` = `29e9`, `ram-3` = `f032`, in `E:\pao-agy-test\`) through the `PAO.exe` GUI supervisor (chat-first light mode, concurrency 1; `analysis.json`, `script.json`, and `vo/` pre-copied to avoid spending ElevenLabs credits, so Isolate/Demucs, Build, Export, and Caption ran for real on all 3 jobs; total 85.9 s). Sampled `WorkingSet64` and `PrivateMemorySize64` every 1 s:
+
+| Process | Role | Peak Working Set | Peak Private | Span |
+|---|---|---:|---:|---|
+| `PAO.exe` (PID 6416) | GUI window | **428.7 MB** | 676.2 MB | 0–82.5 s (settled 428.6 MB) |
+| `PAO.exe` (PID 15356) | Job 1 worker (`f032`) | **312.8 MB** | 231.6 MB | 6.1–27.5 s |
+| `PAO.exe` (PID 9920) | Job 1 Isolate child (Demucs) | **833.7 MB** | 1471.0 MB | 12.2–18.4 s |
+| `PAO.exe` (PID 19792) | Job 2 worker (`29e9`) | **391.9 MB** | 305.3 MB | 28.6–62.2 s |
+| `PAO.exe` (PID 29316) | Job 2 Isolate child (Demucs) | **889.1 MB** | 1516.3 MB | 43.9–53.0 s |
+| `PAO.exe` (PID 9960) | Job 3 worker (`f032`) | **321.0 MB** | 233.7 MB | 64.2–81.5 s |
+| `PAO.exe` (PID 26000) | Job 3 Isolate child (Demucs) | **826.6 MB** | 1453.0 MB | 68.3–73.4 s |
+
+- Every process stayed well under 2 GB (max worker WS 391.9 MB, max Demucs child WS 889.1 MB, GUI flat at 428.7 MB across all 3 jobs with no growth). No RAM fix needed.
