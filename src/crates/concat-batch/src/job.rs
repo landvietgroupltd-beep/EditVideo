@@ -60,11 +60,16 @@ pub struct JobSpec {
 /// The Gemini API model a job uses when none is named: a Flash model the
 /// free tier serves.
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash";
-/// The Antigravity model a job uses when none is named.
-pub const DEFAULT_AGY_MODEL: &str = "gemini-4-carbon-medium";
+/// The Antigravity model a job uses when none is named, and so the one
+/// that reads the video in Analyze. The light model: on the reference
+/// jobs it read a video in 25-32 s with the short analyze prompt, where
+/// `gemini-4-carbon-medium` took 149-198 s, and found the same captions
+/// (its voice times are then set on the separated voice stem, see
+/// `wav::align_voice`). A heavier model chosen in Settings still applies.
+pub const DEFAULT_AGY_MODEL: &str = "gemini-4-carbon-low";
 /// The Antigravity model the questions that read no video are asked with
 /// (the script, the rewrites, the caption): a lighter model answers them
-/// in seconds. The video's own analysis keeps the job's model.
+/// in seconds, whatever model the job reads the video with.
 pub const FAST_AGY_MODEL: &str = "gemini-4-carbon-low";
 
 fn default_gemini_model() -> String {
@@ -212,7 +217,8 @@ mod tests {
         let old = r#"{"id":"j","source":{"File":"a.mp4"},"language":"ph","gender":"Male","project_dir":"p"}"#;
         let spec: JobSpec = serde_json::from_str(old).unwrap();
         assert_eq!(spec.ai_backend, AiBackend::Auto);
-        assert_eq!(spec.agy_model, "gemini-4-carbon-medium");
+        assert_eq!(spec.agy_model, DEFAULT_AGY_MODEL);
+        assert_eq!(spec.agy_model, "gemini-4-carbon-low");
         assert_eq!(spec.gemini_model, "gemini-3.5-flash");
         assert!(!spec.verify);
     }

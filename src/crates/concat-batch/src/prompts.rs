@@ -25,9 +25,25 @@ fn bundled(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Earlier bundled copies of a prompt. A copy in the config folder that
+/// is still exactly one of these was never edited by the user, so it is
+/// replaced by the current bundled prompt rather than kept.
+fn retired(name: &str) -> &'static [&'static str] {
+    match name {
+        "analyze" => &[include_str!("../assets/prompts/retired/analyze-1.md")],
+        _ => &[],
+    }
+}
+
+/// `a` and `b` are the same text, whatever their line endings.
+fn same_text(a: &str, b: &str) -> bool {
+    a.replace('\r', "").trim_end() == b.replace('\r', "").trim_end()
+}
+
 /// Reads `<config_dir>/batch-prompts/<name>.md`, first copying the bundled
-/// default there when it is absent. When the file cannot be written or
-/// read, the bundled default is used and the problem logged.
+/// default there when it is absent, or when it is an unedited copy of an
+/// earlier default. When the file cannot be written or read, the bundled
+/// default is used and the problem logged.
 pub fn load(config_dir: &Path, name: &str) -> String {
     let Some(default) = bundled(name) else {
         log::error!("there is no bundled prompt named {name:?}");
@@ -35,6 +51,18 @@ pub fn load(config_dir: &Path, name: &str) -> String {
     };
     let dir = config_dir.join(DIR);
     let path = dir.join(format!("{name}.md"));
+    if let Ok(kept) = std::fs::read_to_string(&path)
+        && retired(name).iter().any(|old| same_text(&kept, old))
+    {
+        log::info!(
+            "the {name} prompt in {} is an unedited earlier default; using the new one",
+            path.display()
+        );
+        if let Err(e) = std::fs::write(&path, default) {
+            log::warn!("could not update {}: {e}", path.display());
+            return default.to_string();
+        }
+    }
     if !path.exists() {
         let wrote = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, default));
         if let Err(e) = wrote {
@@ -108,6 +136,27 @@ mod tests {
         let file = tmp.path().join("batch-prompts").join("caption.md");
         std::fs::write(&file, "mine {{text_language}}").unwrap();
         assert_eq!(load(tmp.path(), "caption"), "mine {{text_language}}");
+    }
+
+    /// An unedited copy of the earlier analyze prompt (with Windows line
+    /// endings, as a build on Windows wrote it) gives way to the new one;
+    /// an edited copy stays.
+    #[test]
+    fn an_unedited_old_default_is_replaced_and_an_edit_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("batch-prompts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("analyze.md");
+        let old = retired("analyze")[0]
+            .replace('\r', "")
+            .replace('\n', "\r\n");
+        std::fs::write(&file, &old).unwrap();
+        let now = load(tmp.path(), "analyze");
+        assert!(same_text(&now, bundled("analyze").unwrap()));
+        assert!(same_text(&std::fs::read_to_string(&file).unwrap(), &now));
+        let edited = format!("{old}\r\nAlso list emoji.");
+        std::fs::write(&file, &edited).unwrap();
+        assert_eq!(load(tmp.path(), "analyze"), edited);
     }
 
     #[test]

@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+//! Small things read from PCM WAV files: their samples, where speech is,
+//! and the AI's voice times set on the speech the file really holds.
+
+/// The samples of `wav`, a 16-bit PCM RIFF/WAVE file, mixed to one
+/// channel, and its rate; `None` when it is not such a file.
+pub fn mono_samples(wav: &[u8]) -> Option<(Vec<f32>, u32)> {
+    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut at = 12;
+    let mut format: Option<(u32, usize, u16)> = None;
+    while at + 8 <= wav.len() {
+        let size = u32::from_le_bytes(wav[at + 4..at + 8].try_into().ok()?) as usize;
+        let body = at + 8;
+        match &wav[at..at + 4] {
+            b"fmt " if body + 16 <= wav.len() => {
+                let channels = u16::from_le_bytes(wav[body + 2..body + 4].try_into().ok()?);
+                let rate = u32::from_le_bytes(wav[body + 4..body + 8].try_into().ok()?);
+                let bits = u16::from_le_bytes(wav[body + 14..body + 16].try_into().ok()?);
+                format = Some((rate, usize::from(channels), bits));
+            }
+            b"data" => {
+                let (rate, channels, bits) = format?;
+                if bits != 16 || channels == 0 || rate == 0 {
+                    return None;
+                }
+                let end = (body + size).min(wav.len());
+                let mono = wav[body..end]
+                    .chunks_exact(2 * channels)
+                    .map(|frame| {
+                        frame
+                            .chunks_exact(2)
+                            .map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])))
+                            .sum::<f32>()
+                            / (channels as f32 * 32768.0)
+                    })
+                    .collect();
+                return Some((mono, rate));
+            }
+            _ => {}
+        }
+        at = body + size + (size & 1);
+    }
+    None
+}
+
+/// Level over which a 20 ms window holds speech: -35 dBFS.
+const SPEECH_LEVEL: f32 = 0.017_782_8;
+/// The window the level is measured over, in seconds.
+const SPEECH_WINDOW: f64 = 0.02;
+/// Gaps shorter than this, in seconds, are inside one stretch of speech.
+const SPEECH_GAP: f64 = 0.15;
+/// Stretches shorter than this, in seconds, are clicks, not speech.
+const SPEECH_MIN: f64 = 0.1;
+
+/// The stretches of speech in `samples` at `rate`, as `(start, end)`
+/// seconds: 20 ms windows over -35 dBFS, gaps under 0.15 s bridged,
+/// pieces under 0.1 s dropped. Meant for the isolated voice stem.
+pub fn speech_spans(samples: &[f32], rate: u32) -> Vec<(f64, f64)> {
+    if rate == 0 {
+        return Vec::new();
+    }
+    let step = ((f64::from(rate) * SPEECH_WINDOW).round() as usize).max(1);
+    let seconds = |i: usize| (i * step) as f64 / f64::from(rate);
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    let mut open: Option<usize> = None;
+    let windows = samples.len().div_ceil(step);
+    for i in 0..=windows {
+        let loud = samples
+            .get(i * step..((i + 1) * step).min(samples.len()))
+            .is_some_and(|w| {
+                !w.is_empty()
+                    && (w.iter().map(|s| s * s).sum::<f32>() / w.len() as f32).sqrt()
+                        >= SPEECH_LEVEL
+            });
+        match (loud, open) {
+            (true, None) => open = Some(i),
+            (false, Some(from)) => {
+                let (s, e) = (seconds(from), seconds(i));
+                match spans.last_mut() {
+                    Some(last) if s - last.1 < SPEECH_GAP => last.1 = e,
+                    _ => spans.push((s, e)),
+                }
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    spans.retain(|(s, e)| e - s >= SPEECH_MIN);
+    spans
+}
+
+/// How far, in seconds, a voice segment's start moves to meet speech.
+const ALIGN_REACH: f64 = 1.2;
+
+/// `segments` (`(start, end)` seconds, in order) moved onto the speech in
+/// `spans`: each start onto the nearest start of speech within
+/// [`ALIGN_REACH`] that comes after the segment before, and each end onto
+/// the end of the last stretch of speech that starts inside the segment,
+/// before the next one. A segment with no speech near is left where it
+/// is. Ends never pass the next segment's start nor `duration`.
+pub fn align_voice(
+    segments: &[(f64, f64)],
+    spans: &[(f64, f64)],
+    duration: f64,
+) -> Vec<(f64, f64)> {
+    let mut starts = Vec::with_capacity(segments.len());
+    let mut floor = 0.0_f64;
+    let mut used = 0;
+    for &(start, _) in segments {
+        let pick = spans
+            .iter()
+            .enumerate()
+            .skip(used)
+            .filter(|(_, s)| s.0 >= floor && (s.0 - start).abs() <= ALIGN_REACH)
+            .min_by(|a, b| (a.1.0 - start).abs().total_cmp(&(b.1.0 - start).abs()));
+        let new = match pick {
+            Some((i, s)) => {
+                used = i + 1;
+                s.0
+            }
+            None => start.max(floor),
+        };
+        starts.push(new);
+        floor = new + 0.05;
+    }
+    let mut out = Vec::with_capacity(segments.len());
+    for (i, &(start, end)) in segments.iter().enumerate() {
+        let new_start = starts[i];
+        let upper = starts.get(i + 1).copied().unwrap_or(duration).min(duration);
+        let heard = spans
+            .iter()
+            .filter(|s| s.0 >= new_start - 1e-6 && s.0 < upper)
+            .map(|s| s.1.min(upper))
+            .fold(None, |best: Option<f64>, e| {
+                Some(best.map_or(e, |b| b.max(e)))
+            });
+        let new_end = match heard {
+            Some(e) if (e - end).abs() <= 2.0 * ALIGN_REACH && e > new_start => e,
+            _ => (end - start + new_start).min(upper),
+        };
+        out.push((
+            new_start,
+            new_end
+                .max(new_start + 0.05)
+                .min(upper.max(new_start + 0.05)),
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav16(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+        let data = samples.len() * 2;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2 * u32::from(channels)).to_le_bytes());
+        out.extend_from_slice(&(2 * channels).to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data as u32).to_le_bytes());
+        for s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn stereo_is_mixed_to_one_channel() {
+        let wav = wav16(8000, 2, &[16384, 0, -16384, -16384]);
+        let (mono, rate) = mono_samples(&wav).unwrap();
+        assert_eq!(rate, 8000);
+        assert_eq!(mono.len(), 2);
+        assert!((mono[0] - 0.25).abs() < 1e-6 && (mono[1] + 0.5).abs() < 1e-6);
+        assert!(mono_samples(b"RIFF....WAVEjunk").is_none());
+    }
+
+    #[test]
+    fn speech_is_found_between_silences() {
+        let rate = 16_000;
+        let mut s = vec![0.0f32; rate as usize / 2];
+        s.extend((0..rate as usize).map(|i| 0.3 * (i as f32 * 0.1).sin()));
+        s.extend(vec![0.0; rate as usize / 2]);
+        s.extend((0..rate as usize / 2).map(|i| 0.3 * (i as f32 * 0.1).sin()));
+        let spans = speech_spans(&s, rate);
+        assert_eq!(spans.len(), 2, "{spans:?}");
+        assert!((spans[0].0 - 0.5).abs() < 0.03 && (spans[0].1 - 1.5).abs() < 0.03);
+        assert!((spans[1].0 - 2.0).abs() < 0.03 && (spans[1].1 - 2.5).abs() < 0.03);
+    }
+
+    /// The speech in the 29e9 reference's voice stem, and the times a fast
+    /// model gave its first segments: up to a second early.
+    #[test]
+    fn early_model_times_move_onto_the_speech() {
+        let spans = [
+            (0.24, 2.64),
+            (3.38, 5.2),
+            (5.94, 8.58),
+            (9.28, 10.76),
+            (11.5, 12.66),
+            (13.42, 14.22),
+            (14.96, 17.96),
+        ];
+        let model = [
+            (0.1, 2.7),
+            (2.9, 5.3),
+            (5.6, 8.4),
+            (8.7, 10.3),
+            (10.6, 12.3),
+            (12.6, 13.8),
+            (14.1, 17.5),
+        ];
+        let got = align_voice(&model, &spans, 20.0);
+        for (g, s) in got.iter().zip(&spans) {
+            assert!((g.0 - s.0).abs() < 1e-9, "{got:?}");
+            assert!((g.1 - s.1).abs() < 1e-9, "{got:?}");
+        }
+    }
+
+    #[test]
+    fn a_segment_with_no_speech_near_stays_and_ends_stay_inside() {
+        let spans = [(0.5, 2.0), (9.0, 10.0)];
+        let got = align_voice(&[(0.3, 1.9), (4.0, 6.0), (8.5, 12.0)], &spans, 11.0);
+        assert_eq!(got[0], (0.5, 2.0));
+        // Nothing within reach of 4.0: kept, with its length.
+        assert_eq!(got[1], (4.0, 6.0));
+        assert_eq!(got[2], (9.0, 10.0));
+        // Ends never run past the next start nor the video.
+        let tight = align_voice(&[(0.0, 5.0), (3.0, 4.0)], &[(0.0, 4.5), (3.1, 3.9)], 4.2);
+        assert!(tight[0].1 <= tight[1].0 + 1e-9, "{tight:?}");
+        assert!(tight[1].1 <= 4.2 + 1e-9, "{tight:?}");
+    }
+}

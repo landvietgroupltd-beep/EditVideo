@@ -346,6 +346,7 @@ impl AgyAi {
             full
         };
         command.arg(format!("--print={print}"));
+        let began = std::time::Instant::now();
         let ran = run_captured(&mut command, cancel, self.timeout);
         self.sweep();
         let (status, stdout, stderr) = ran.map_err(|e| match e {
@@ -358,6 +359,7 @@ impl AgyAi {
         let ok = status;
         match envelope(&stdout) {
             Some(env) => {
+                log_answer(&self.model, began.elapsed(), &env);
                 let success = env["status"]
                     .as_str()
                     .is_some_and(|s| s.eq_ignore_ascii_case("success"));
@@ -1023,6 +1025,25 @@ fn no_window(command: &mut Command) {
     }
     #[cfg(not(windows))]
     let _ = command;
+}
+
+/// Logs how long one agy answer took: on the clock, by agy's own count,
+/// in turns and in tokens, so the log shows where a step's time goes.
+fn log_answer(model: &str, took: Duration, env: &Value) {
+    log::info!(
+        "Antigravity ({model}) answered in {:.1} s (agy: {} s, {} turn(s), {} token(s), {} bytes)",
+        took.as_secs_f64(),
+        env["duration_seconds"]
+            .as_f64()
+            .map_or_else(|| "?".to_owned(), |s| format!("{s:.1}")),
+        env["num_turns"]
+            .as_u64()
+            .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+        env["usage"]["total_tokens"]
+            .as_u64()
+            .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+        env["response"].as_str().map_or(0, str::len),
+    );
 }
 
 /// The prompt with what the agent needs to know first: the files it is

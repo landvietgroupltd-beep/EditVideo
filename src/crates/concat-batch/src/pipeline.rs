@@ -46,6 +46,7 @@ use crate::job::{Gender, JobSpec, JobState, Progress, Source, Step};
 use crate::lang::LanguageProfile;
 use crate::prompts;
 use crate::script::{self, Script};
+use crate::wav;
 
 /// What a job runs with.
 pub struct Env {
@@ -511,7 +512,12 @@ impl Job<'_> {
         let source = self.file(Step::Download.file());
         let ai = self.env.ai.name().to_owned();
         self.tell(Step::Analyze, 0.1, &format!("sending the video to {ai}"));
+        let began = Instant::now();
         let video = self.upload(&source)?;
+        log::info!(
+            "analyze: the video was handed to {ai} in {:.1} s",
+            began.elapsed().as_secs_f64()
+        );
         // The backend may have changed on the way (quota, sign-in).
         let ai = self.env.ai.name().to_owned();
         self.tell(Step::Analyze, 0.4, &format!("{ai} is reading the video"));
@@ -520,9 +526,20 @@ impl Job<'_> {
             &[("text_language", &self.env.profile.gemini_text_language)],
         );
         let schema = analysis::schema();
+        let began = Instant::now();
         let reply = self.ask_json(&prompt, std::slice::from_ref(&video), &schema)?;
+        log::info!(
+            "analyze: {ai} read the video in {:.1} s",
+            began.elapsed().as_secs_f64()
+        );
         let duration = probe(&source)?.duration;
         let analysis = analysis::parse(reply, duration)?;
+        log::info!(
+            "analyze: {} voice segment(s), {} text(s) ({} to cover)",
+            analysis.voice.len(),
+            analysis.texts.len(),
+            analysis.texts.iter().filter(|t| !t.keep).count()
+        );
         write_json(&self.file(Step::Analyze.file()), &analysis)
     }
 
@@ -599,9 +616,10 @@ impl Job<'_> {
         }
         let language = profile.elevenlabs_language_code.clone();
         let model = profile.elevenlabs_model.clone();
-        let analysis = self.analysis()?;
+        let mut analysis = self.analysis()?;
         let script = self.script()?;
         let duration = probe(&self.file(Step::Download.file()))?.duration;
+        self.time_voice_by_ear(&mut analysis, duration);
         std::fs::create_dir_all(self.file("vo")).map_err(|e| e.to_string())?;
         let count = analysis.voice.len();
         let mut texts = Vec::with_capacity(count);
@@ -667,6 +685,38 @@ impl Job<'_> {
             });
         }
         write_json(&self.file(Step::Voice.file()), &out)
+    }
+
+    /// Sets the AI's voice times on the speech the separated voice stem
+    /// (Isolate's `voice.wav`) really holds: the model reads a video about
+    /// once a second, and its times can be a second off (see
+    /// [`wav::align_voice`]). Without a readable stem the times stand.
+    fn time_voice_by_ear(&self, analysis: &mut Analysis, duration: f64) {
+        let stem = self.file("voice.wav");
+        let Some((samples, rate)) = std::fs::read(&stem)
+            .ok()
+            .and_then(|b| wav::mono_samples(&b))
+        else {
+            log::info!("voice: no readable voice stem; the AI's times stand");
+            return;
+        };
+        let spans = wav::speech_spans(&samples, rate);
+        let given: Vec<(f64, f64)> = analysis.voice.iter().map(|s| (s.start, s.end)).collect();
+        let heard = wav::align_voice(&given, &spans, duration);
+        let moved = given
+            .iter()
+            .zip(&heard)
+            .map(|(g, h)| (g.0 - h.0).abs())
+            .fold(0.0_f64, f64::max);
+        log::info!(
+            "voice: {} segment(s) set on {} stretch(es) of speech, starts moved up to {moved:.2} s",
+            heard.len(),
+            spans.len()
+        );
+        for (seg, (start, end)) in analysis.voice.iter_mut().zip(heard) {
+            seg.start = start;
+            seg.end = end;
+        }
     }
 
     fn speak(&self, text: &str, voice: &Voice, speed: f32) -> Result<Vec<f32>, Stop> {
