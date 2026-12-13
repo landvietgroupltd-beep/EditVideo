@@ -164,7 +164,7 @@ impl JobSettings {
             root: prefs.batch_dir.clone().unwrap_or_else(default_root),
             concurrency: prefs
                 .batch_concurrency
-                .map_or(default_concurrency(ai_backend), usize::from)
+                .map_or(default_concurrency(), usize::from)
                 .clamp(1, MAX_CONCURRENCY),
             ai_backend,
             gemini_model: named(&prefs.gemini_model, DEFAULT_GEMINI_MODEL),
@@ -176,7 +176,7 @@ impl JobSettings {
 
 /// Workers at once when the settings name no number: one, whichever AI
 /// answers.
-pub fn default_concurrency(_backend: AiBackend) -> usize {
+pub fn default_concurrency() -> usize {
     DEFAULT_CONCURRENCY
 }
 
@@ -1023,8 +1023,7 @@ mod tests {
         let defaults = JobSettings::from_prefs(&Preferences::default());
         assert_eq!(defaults.concurrency, 1);
         assert!(!defaults.verify);
-        assert_eq!(default_concurrency(AiBackend::Auto), 1);
-        assert_eq!(default_concurrency(AiBackend::Antigravity), 1);
+        assert_eq!(default_concurrency(), 1);
         assert_eq!(defaults.ai_backend, AiBackend::Auto);
         assert_eq!(defaults.gemini_model, DEFAULT_GEMINI_MODEL);
         assert_eq!(defaults.agy_model, DEFAULT_AGY_MODEL);

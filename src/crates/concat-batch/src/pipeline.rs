@@ -629,6 +629,7 @@ impl Job<'_> {
                 analysis: &analysis,
                 read: 0,
                 count,
+                retrying: None,
             },
             texts,
             &slots,
@@ -718,21 +719,14 @@ impl Job<'_> {
             ],
         );
         let schema = script::schema();
-        let mut reply = self.ask_json_fast(&prompt, &schema)?;
-        // Only the voice lines are asked for; texts are not this call's.
-        reply
-            .as_object_mut()
-            .ok_or("the rewrite reply is not an object".to_owned())?
-            .insert("texts".into(), serde_json::json!([]));
-        let lines = script::parse(reply, &some)?.voice;
+        let reply = self.ask_json_fast(&prompt, &schema)?;
+        let kept = parse_rewrites(&reply, long)?;
         log::info!(
-            "{} segment(s) rewritten shorter in one question",
+            "{} of {} segment(s) rewritten shorter in one question",
+            kept.len(),
             long.len()
         );
-        Ok(lines
-            .into_iter()
-            .filter_map(|l| long.get(l.seg).map(|&(seg, _)| (seg, l.text)))
-            .collect())
+        Ok(kept)
     }
 
     fn build(&mut self) -> Done {
@@ -1175,10 +1169,22 @@ struct JobLines<'j, 'a> {
     job: &'j mut Job<'a>,
     voice: Voice<'j>,
     analysis: &'j Analysis,
-    /// Reads so far, for the progress bar.
+    /// First-pass reads started so far, for the progress bar.
     read: usize,
     /// Lines in all.
     count: usize,
+    /// Once the rewrite starts: `(re-reads started, long lines)`.
+    retrying: Option<(usize, usize)>,
+}
+
+/// Voice step progress across the first reads (`0..0.7`), the batched
+/// rewrite (`0.7`) and the second reads (`0.75..0.95`): stays under `1.0`
+/// until the step finishes.
+fn voice_progress(read: usize, count: usize, retrying: Option<(usize, usize)>) -> f32 {
+    match retrying {
+        None => 0.7 * (read.min(count) as f32 / count.max(1) as f32),
+        Some((done, total)) => 0.75 + 0.2 * (done.min(total) as f32 / total.max(1) as f32),
+    }
 }
 
 impl Lines for JobLines<'_, '_> {
@@ -1186,12 +1192,18 @@ impl Lines for JobLines<'_, '_> {
         if self.job.cancelled() {
             return Err(Stop::Cancelled);
         }
-        self.job.tell(
-            Step::Voice,
-            self.read as f32 / self.count.max(1) as f32,
-            &format!("reading line {} of {}", seg + 1, self.count),
-        );
-        self.read += 1;
+        let fraction = voice_progress(self.read, self.count, self.retrying);
+        let label = match &mut self.retrying {
+            None => {
+                self.read += 1;
+                format!("reading line {} of {}", seg + 1, self.count)
+            }
+            Some((done, _)) => {
+                *done += 1;
+                format!("re-reading line {} of {}", seg + 1, self.count)
+            }
+        };
+        self.job.tell(Step::Voice, fraction, &label);
         self.job.speak(text, &self.voice, 1.0)
     }
 
@@ -1199,13 +1211,60 @@ impl Lines for JobLines<'_, '_> {
         if self.job.cancelled() {
             return Err(Stop::Cancelled);
         }
+        self.retrying = Some((0, long.len()));
         self.job.tell(
             Step::Voice,
-            self.read as f32 / self.count.max(1) as f32,
+            0.7,
             &format!("writing {} line(s) shorter", long.len()),
         );
         self.job.rewrite_all(self.analysis, long)
     }
+}
+
+/// Reads the batched rewrite reply: keeps every line whose `seg` maps to a
+/// requested entry in `long` and whose `text` is non-empty, ignoring bad,
+/// empty, duplicate or unknown entries so one bad line does not lose the
+/// rest. Fails only when the reply holds no `voice` array at all.
+fn parse_rewrites(
+    reply: &serde_json::Value,
+    long: &[(usize, f64)],
+) -> Result<Vec<(usize, String)>, String> {
+    let items = reply
+        .get("voice")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "the rewrite reply has no voice array".to_owned())?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(items.len().min(long.len()));
+    for item in items {
+        let Some(index) = item
+            .get("seg")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+        else {
+            log::warn!("ignoring rewrite line with invalid seg: {item}");
+            continue;
+        };
+        let Some(&(seg, _)) = long.get(index) else {
+            log::warn!("ignoring rewrite line for unrequested index {index}");
+            continue;
+        };
+        let Some(text) = item
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            log::warn!("ignoring empty rewrite line for segment {seg}");
+            continue;
+        };
+        if !seen.insert(seg) {
+            log::warn!("ignoring duplicate rewrite line for segment {seg}");
+            continue;
+        }
+        out.push((seg, text.to_owned()));
+    }
+    out.sort_by_key(|(seg, _)| *seg);
+    Ok(out)
 }
 
 /// A line read and fitted to its slot.
@@ -1251,11 +1310,18 @@ fn fit_lines(
     if !long.is_empty() {
         match lines.rewrite(&long) {
             Ok(shorter) => {
+                let mut seen = std::collections::HashSet::new();
                 for (i, text) in shorter {
                     let asked = long.iter().any(|&(seg, _)| seg == i);
-                    if let Some(line) = out.get_mut(i).filter(|l| asked && l.text != text) {
-                        line.samples = lines.speak(i, &text)?;
-                        line.text = text;
+                    if asked
+                        && seen.insert(i)
+                        && let Some(line) = out.get_mut(i).filter(|l| l.text != text)
+                    {
+                        let samples = lines.speak(i, &text)?;
+                        if samples.len() < line.samples.len() {
+                            line.samples = samples;
+                            line.text = text;
+                        }
                     }
                 }
             }
@@ -3205,6 +3271,111 @@ mod tests {
         assert!(got[1].too_long && got[2].too_long);
         assert!(!got[3].too_long);
         assert_eq!(got[3].samples.len(), 4 * rate);
+    }
+
+    #[test]
+    fn a_longer_rewrite_keeps_the_shorter_original() {
+        struct WordierLines {
+            speaks: Vec<usize>,
+            rewrites: usize,
+        }
+
+        impl Lines for WordierLines {
+            fn speak(&mut self, seg: usize, text: &str) -> Result<Vec<f32>, Stop> {
+                self.speaks.push(seg);
+                let words = text.split_whitespace().count();
+                Ok(vec![0.0; words * elevenlabs::SAMPLE_RATE as usize])
+            }
+
+            fn rewrite(&mut self, long: &[(usize, f64)]) -> Result<Vec<(usize, String)>, Stop> {
+                self.rewrites += 1;
+                Ok(long
+                    .iter()
+                    .map(|&(seg, _)| {
+                        let text = match seg {
+                            // Longer than the 5-word original: 6 s > 5 s.
+                            0 => "one two three four five six",
+                            // Same length as the 5-word original: not shorter.
+                            _ => "v w x y z",
+                        };
+                        (seg, text.to_owned())
+                    })
+                    .collect())
+            }
+        }
+
+        let slots = [
+            Slot {
+                start: 0.0,
+                end: 4.0,
+                room_after: 0.0,
+            },
+            Slot {
+                start: 5.0,
+                end: 9.0,
+                room_after: 0.0,
+            },
+        ];
+        let mut lines = WordierLines {
+            speaks: Vec::new(),
+            rewrites: 0,
+        };
+        let got = fit_lines(
+            &mut lines,
+            vec!["a b c d e".into(), "p q r s t".into()],
+            &slots,
+        )
+        .unwrap();
+        assert_eq!(lines.rewrites, 1);
+        assert_eq!(lines.speaks, [0, 1, 0, 1]);
+        // Both rewrites were no shorter than the 5 s originals, so the
+        // originals are kept and sped up within 1.25x with no review note.
+        assert_eq!(got[0].text, "a b c d e");
+        assert!(!got[0].too_long);
+        assert_eq!(got[1].text, "p q r s t");
+        assert!(!got[1].too_long);
+        let rate = elevenlabs::SAMPLE_RATE as usize;
+        assert_eq!(got[0].samples.len(), 4 * rate);
+        assert_eq!(got[1].samples.len(), 4 * rate);
+    }
+
+    #[test]
+    fn rewrite_keeps_usable_lines_and_ignores_bad_ones() {
+        // Requested original segments: 1, 3, 5, 7 (indexed 0..4 in the reply).
+        let long = [(1, 3.0), (3, 2.5), (5, 4.0), (7, 3.5)];
+        let reply = serde_json::json!({
+            "voice": [
+                {"seg": 2, "text": "  short five  "},
+                {"seg": 1, "text": "   "},
+                {"seg": 99, "text": "out of range"},
+                {"seg": "bad", "text": "wrong seg type"},
+                {"seg": 0},
+                {"seg": 0, "text": "short one"},
+                {"seg": 0, "text": "duplicate one"}
+            ]
+        });
+        let got = parse_rewrites(&reply, &long).unwrap();
+        assert_eq!(
+            got,
+            vec![(1, "short one".to_owned()), (5, "short five".to_owned())]
+        );
+        assert!(parse_rewrites(&serde_json::json!({"texts": []}), &long).is_err());
+    }
+
+    #[test]
+    fn voice_progress_stays_under_one_until_done() {
+        let mut seen = Vec::new();
+        for read in 0..4 {
+            seen.push(voice_progress(read, 4, None));
+        }
+        seen.push(0.7);
+        for done in 0..3 {
+            seen.push(voice_progress(4, 4, Some((done, 3))));
+        }
+        assert!(seen.iter().all(|&f| (0.0..1.0).contains(&f)), "{seen:?}");
+        for pair in seen.windows(2) {
+            assert!(pair[0] <= pair[1], "progress went backwards: {seen:?}");
+        }
     }
 
     #[test]

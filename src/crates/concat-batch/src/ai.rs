@@ -245,12 +245,38 @@ impl AgyAi {
         self.serial
     }
 
-    /// Runs `ask` with [`FAST_AGY_MODEL`] in place of the job's model.
-    fn with_fast<T>(&mut self, ask: impl FnOnce(&mut Self) -> T) -> T {
-        let model = std::mem::replace(&mut self.model, FAST_AGY_MODEL.to_owned());
-        let got = ask(self);
-        self.model = model;
-        got
+    /// Runs `ask` with [`FAST_AGY_MODEL`] in place of the job's model; if
+    /// that fails for a reason other than cancellation, sign-in or quota
+    /// (such as the fast model not being offered), tries once more with the
+    /// job's configured model.
+    fn with_fast<T>(
+        &mut self,
+        cancel: &AtomicBool,
+        mut ask: impl FnMut(&mut Self) -> Result<T, GeminiError>,
+    ) -> Result<T, GeminiError> {
+        if self.model == FAST_AGY_MODEL {
+            return ask(self);
+        }
+        let configured = std::mem::replace(&mut self.model, FAST_AGY_MODEL.to_owned());
+        let first = ask(self);
+        self.model = configured;
+        match first {
+            Ok(got) => Ok(got),
+            Err(err)
+                if cancel.load(Ordering::Relaxed)
+                    || matches!(err, GeminiError::Quota(_) | GeminiError::Key(_))
+                    || matches!(&err, GeminiError::Other(m) if m == "cancelled") =>
+            {
+                Err(err)
+            }
+            Err(err) => {
+                log::warn!(
+                    "Antigravity fast model {FAST_AGY_MODEL} failed ({err}); retrying once with {}",
+                    self.model
+                );
+                ask(self)
+            }
+        }
     }
 
     /// Writes `bytes` as the workspace file `name`, read-only.
@@ -411,7 +437,7 @@ impl Ai for AgyAi {
         schema: &Value,
         cancel: &AtomicBool,
     ) -> Result<Value, GeminiError> {
-        self.with_fast(|ai| ai.generate_json(prompt, &[], schema, cancel))
+        self.with_fast(cancel, |ai| ai.generate_json(prompt, &[], schema, cancel))
     }
 
     fn generate_text_fast(
@@ -419,7 +445,7 @@ impl Ai for AgyAi {
         prompt: &str,
         cancel: &AtomicBool,
     ) -> Result<String, GeminiError> {
-        self.with_fast(|ai| ai.generate_text(prompt, &[], cancel))
+        self.with_fast(cancel, |ai| ai.generate_text(prompt, &[], cancel))
     }
 
     fn name(&self) -> &str {
@@ -1326,6 +1352,67 @@ mod tests {
         let args = std::fs::read_to_string(tmp.path().join("args.txt")).unwrap();
         assert!(args.contains("gemini-4-carbon-medium"), "{args}");
         assert!(!args.contains(FAST_AGY_MODEL), "{args}");
+    }
+
+    /// If the fast model fails for a non-quota, non-cancel reason, agy
+    /// retries once with the job's configured model; quota and cancel do
+    /// not retry.
+    #[test]
+    fn fast_model_failure_retries_once_on_configured_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_model = r#"{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection (--model \"gemini-4-carbon-low\")","finished_reason":"error"}"#;
+        let ok_text = r#"{"status":"SUCCESS","response":"Buy now!\n"}"#;
+        std::fs::write(tmp.path().join("fail.txt"), bad_model).unwrap();
+        std::fs::write(tmp.path().join("ok.txt"), ok_text).unwrap();
+        let prog = fake(
+            tmp.path(),
+            &format!(
+                "@echo off\r\n>> \"%~dp0models.txt\" echo %~2\r\nif \"%~2\"==\"{FAST_AGY_MODEL}\" (\r\n  type \"%~dp0fail.txt\"\r\n  exit /b 1\r\n)\r\ntype \"%~dp0ok.txt\"\r\nexit /b 0\r\n"
+            ),
+            &format!(
+                "#!/bin/sh\necho \"$2\" >> \"$(dirname \"$0\")/models.txt\"\nif [ \"$2\" = \"{FAST_AGY_MODEL}\" ]; then\n  cat \"$(dirname \"$0\")/fail.txt\"\n  exit 1\nfi\ncat \"$(dirname \"$0\")/ok.txt\"\nexit 0\n"
+            ),
+        );
+        let models_file = tmp.path().join("models.txt");
+        let read_models = || -> Vec<String> {
+            std::fs::read_to_string(&models_file)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect()
+        };
+        let mut ai = agy(prog, &tmp.path().join("ws"));
+        let never = AtomicBool::new(false);
+
+        // Text call: fast model fails -> retries once with configured model.
+        let got = ai.generate_text_fast("caption", &never).unwrap();
+        assert_eq!(got.trim(), "Buy now!");
+        assert_eq!(read_models(), [FAST_AGY_MODEL, "gemini-4-carbon-medium"]);
+
+        // JSON call: fast model fails -> retries once with configured model.
+        let _ = std::fs::remove_file(&models_file);
+        std::fs::write(tmp.path().join("ok.txt"), SUCCESS).unwrap();
+        let got = ai
+            .generate_json_fast("script", &json!({"type": "OBJECT"}), &never)
+            .unwrap();
+        assert_eq!(got, json!({"texts": [{"text": "hi"}]}));
+        assert_eq!(read_models(), [FAST_AGY_MODEL, "gemini-4-carbon-medium"]);
+
+        // Quota error on fast model does not retry.
+        let _ = std::fs::remove_file(&models_file);
+        std::fs::write(tmp.path().join("fail.txt"), QUOTA).unwrap();
+        let err = ai.generate_text_fast("caption", &never).unwrap_err();
+        assert!(matches!(err, GeminiError::Quota(_)), "{err:?}");
+        assert_eq!(read_models(), [FAST_AGY_MODEL]);
+
+        // Cancel does not retry on configured model.
+        let _ = std::fs::remove_file(&models_file);
+        std::fs::write(tmp.path().join("fail.txt"), bad_model).unwrap();
+        let cancelled = AtomicBool::new(true);
+        let err = ai.generate_text_fast("caption", &cancelled).unwrap_err();
+        assert_eq!(err, GeminiError::Other("cancelled".into()));
+        assert!(!read_models().iter().any(|m| m == "gemini-4-carbon-medium"));
     }
 
     #[test]
