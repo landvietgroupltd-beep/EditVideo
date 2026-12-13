@@ -5,6 +5,10 @@
 //! timeline, in the order of spec section 5.7. Silence after the slot is
 //! used first, then faster speech, then a small stretch, then a rewrite of
 //! the line, and finally a review by a person.
+//!
+//! The batch voice step fits with [`fit_after_rewrite`]: every line too
+//! long is rewritten once (all of them in one question), and what is still
+//! too long is sped up by at most [`MAX_TEMPO`] or else reviewed.
 
 /// The time window a spoken line must fit into.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,6 +45,45 @@ pub enum Decision {
     NeedsReview(String),
 }
 
+/// The longest a line in `slot` may be: the slot and the silence after it.
+pub fn budget(slot: &Slot) -> f64 {
+    (slot.end - slot.start) + slot.room_after
+}
+
+/// The fastest a line still too long after its rewrite is played: past a
+/// quarter faster it sounds hurried.
+pub const MAX_TEMPO: f64 = 1.25;
+
+/// What a line needs to fit its slot once it has had its one rewrite.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fit {
+    /// It fits as it is.
+    Fits,
+    /// Played `tempo` times as fast, at most [`MAX_TEMPO`], it fits.
+    SpeedUp {
+        /// How many times as fast.
+        tempo: f64,
+    },
+    /// Too long even at [`MAX_TEMPO`]: played that fast, and a person
+    /// looks at it.
+    TooLong,
+}
+
+/// How a line of `spoken` seconds is made to fit `slot` with no more
+/// rewrites and no more reads.
+pub fn fit_after_rewrite(slot: &Slot, spoken: f64) -> Fit {
+    let budget = budget(slot);
+    if spoken <= budget {
+        Fit::Fits
+    } else if budget > 0.0 && spoken / budget <= MAX_TEMPO {
+        Fit::SpeedUp {
+            tempo: spoken / budget,
+        }
+    } else {
+        Fit::TooLong
+    }
+}
+
 /// Decides how to fit a spoken line of `spoken` seconds into `slot`.
 ///
 /// `speed_used` is the speech speed already used, `stretched` tells whether
@@ -52,7 +95,7 @@ pub fn decide(
     stretched: bool,
     rewrites: u32,
 ) -> Decision {
-    let budget = (slot.end - slot.start) + slot.room_after;
+    let budget = budget(slot);
     if spoken <= budget {
         return Decision::Place { start: slot.start };
     }
@@ -130,6 +173,15 @@ mod tests {
             decide(&s, 4.0, 1.2, true, 2),
             Decision::NeedsReview(_)
         ));
+    }
+
+    #[test]
+    fn after_the_rewrite_a_line_is_sped_up_a_quarter_at_most() {
+        let s = slot(0.0, 3.0, 1.0);
+        assert_eq!(fit_after_rewrite(&s, 4.0), Fit::Fits);
+        assert_eq!(fit_after_rewrite(&s, 5.0), Fit::SpeedUp { tempo: 1.25 });
+        assert_eq!(fit_after_rewrite(&s, 5.1), Fit::TooLong);
+        assert_eq!(fit_after_rewrite(&slot(1.0, 1.0, 0.0), 0.5), Fit::TooLong);
     }
 
     #[test]

@@ -189,6 +189,8 @@
   "batch.settings.update": "Cập nhật bộ tải",
   "batch.settings.updateFailed": "Không cập nhật được bộ tải: {0}",
   "batch.settings.updating": "Đang cập nhật…",
+  "batch.settings.verify": "Tự kiểm tra lại bằng AI (chậm hơn)",
+  "batch.settings.verifyHint": "Dựng xong, PAO xuất một bản nháp rồi hỏi AI xem còn sót chữ cũ nào để che nốt. Mỗi video lâu thêm vài phút.",
   "batch.sourcePasted": "Đã dán mã nguồn ({0})",
   "batch.sourceRefused": "Không dùng được mã nguồn này: {0}",
   "batch.startEdit": "Bắt đầu dựng",

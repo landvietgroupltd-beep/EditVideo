@@ -3,7 +3,8 @@
 
 //! The batch supervisor, in the window's process: a queue of video tabs,
 //! at most `concurrency` workers (`PAO --batch-job <job.json>`, see
-//! `batch_worker`) running at once, their progress lines read back through
+//! `batch_worker`) running at once - one unless the settings ask for
+//! more - their progress lines read back through
 //! one reader thread each, and the lot kept in `<config>/batch.json` so a
 //! restart picks the queue up where it was.
 //!
@@ -32,11 +33,9 @@ use crate::prefs::Preferences;
 
 /// The state file, in the config folder.
 const FILE: &str = "batch.json";
-/// Workers at once when the settings name no number.
-const DEFAULT_CONCURRENCY: usize = 3;
-/// The same when only the API key's free tier runs the jobs, whose
-/// requests a minute are few.
-const DEFAULT_FREE_CONCURRENCY: usize = 1;
+/// Workers at once when the settings name no number: one, so the queue
+/// runs a video at a time and hands each back as it is done.
+const DEFAULT_CONCURRENCY: usize = 1;
 /// The most workers the settings may ask for.
 pub const MAX_CONCURRENCY: usize = 6;
 /// The longest `batch.json` goes without progress it has not saved.
@@ -144,6 +143,9 @@ pub struct JobSettings {
     pub gemini_model: String,
     /// The Antigravity model.
     pub agy_model: String,
+    /// Whether the jobs re-check their covers with the AI (a draft export
+    /// and one more answer); off unless the settings turn it on.
+    pub verify: bool,
 }
 
 impl JobSettings {
@@ -167,17 +169,15 @@ impl JobSettings {
             ai_backend,
             gemini_model: named(&prefs.gemini_model, DEFAULT_GEMINI_MODEL),
             agy_model: named(&prefs.agy_model, DEFAULT_AGY_MODEL),
+            verify: prefs.batch_verify,
         }
     }
 }
 
-/// Workers at once when the settings name no number: one for the API
-/// key's free tier alone, three otherwise.
-pub fn default_concurrency(backend: AiBackend) -> usize {
-    match backend {
-        AiBackend::ApiKey => DEFAULT_FREE_CONCURRENCY,
-        AiBackend::Auto | AiBackend::Antigravity => DEFAULT_CONCURRENCY,
-    }
+/// Workers at once when the settings name no number: one, whichever AI
+/// answers.
+pub fn default_concurrency(_backend: AiBackend) -> usize {
+    DEFAULT_CONCURRENCY
 }
 
 /// The queue and its workers.
@@ -561,6 +561,7 @@ impl Supervisor {
             gemini_model: self.settings.gemini_model.clone(),
             ai_backend: self.settings.ai_backend,
             agy_model: self.settings.agy_model.clone(),
+            verify: self.settings.verify,
         };
         let folder = tab.project_dir.join("batch");
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -945,6 +946,7 @@ mod tests {
                 ai_backend: AiBackend::Auto,
                 gemini_model: "gemini-2.5-pro".into(),
                 agy_model: DEFAULT_AGY_MODEL.into(),
+                verify: false,
             },
         );
         let (program, args) = fake_worker();
@@ -1014,12 +1016,15 @@ mod tests {
     }
 
     /// What Settings › Batch holds reaches the jobs: the backend, both
-    /// models, the folder, and one worker by default when only the free
-    /// API key runs them.
+    /// models, the folder, the AI re-check (off by default), and one
+    /// worker by default whichever AI runs them.
     #[test]
     fn settings_come_from_the_preferences() {
         let defaults = JobSettings::from_prefs(&Preferences::default());
-        assert_eq!(defaults.concurrency, 3);
+        assert_eq!(defaults.concurrency, 1);
+        assert!(!defaults.verify);
+        assert_eq!(default_concurrency(AiBackend::Auto), 1);
+        assert_eq!(default_concurrency(AiBackend::Antigravity), 1);
         assert_eq!(defaults.ai_backend, AiBackend::Auto);
         assert_eq!(defaults.gemini_model, DEFAULT_GEMINI_MODEL);
         assert_eq!(defaults.agy_model, DEFAULT_AGY_MODEL);
@@ -1043,6 +1048,9 @@ mod tests {
         assert_eq!(chosen(4), 4);
         assert_eq!(chosen(0), 1);
         assert_eq!(chosen(40), MAX_CONCURRENCY);
+        let mut checking = Preferences::default();
+        checking.batch_verify = true;
+        assert!(JobSettings::from_prefs(&checking).verify);
     }
 
     #[test]
@@ -1056,6 +1064,7 @@ mod tests {
             ai_backend: AiBackend::Antigravity,
             gemini_model: "gemini-3.5-flash".into(),
             agy_model: "gemini-4-neon-low".into(),
+            verify: true,
         });
         let second = s.add(links(1), "ph", Gender::Female, false);
         assert!(
@@ -1072,6 +1081,7 @@ mod tests {
         assert_eq!(spec.ai_backend, AiBackend::Antigravity);
         assert_eq!(spec.agy_model, "gemini-4-neon-low");
         assert_eq!(spec.gemini_model, "gemini-3.5-flash");
+        assert!(spec.verify);
         s.cancel(&first[0]);
     }
 

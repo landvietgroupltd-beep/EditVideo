@@ -250,9 +250,12 @@ pub struct Preferences {
     pub facebook_cookies: Option<PathBuf>,
     /// Where batch jobs keep their projects; absent is `<Videos>/PAO Batch`.
     pub batch_dir: Option<PathBuf>,
-    /// How many batch jobs run at once; absent is 1 when only the free API
-    /// key runs them, else 3.
+    /// How many batch jobs run at once; absent is 1, a video at a time.
     pub batch_concurrency: Option<u8>,
+    /// Settings › Batch's "Re-check with AI": each job exports a draft and
+    /// asks the AI what old text still shows. Off by default, since it
+    /// adds minutes to every video.
+    pub batch_verify: bool,
     /// The Concat API on a socket while the window is open.
     #[serde(default)]
     pub server: ServerPrefs,

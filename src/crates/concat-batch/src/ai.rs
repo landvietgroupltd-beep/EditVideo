@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::gemini::{Client, FileRef, GeminiError};
-use crate::job::{AiBackend, JobSpec};
+use crate::job::{AiBackend, FAST_AGY_MODEL, JobSpec};
 
 /// What a person is told when Antigravity is not signed in.
 pub const AGY_LOGIN: &str =
@@ -63,6 +63,26 @@ pub trait Ai {
         files: &[AiFile],
         cancel: &AtomicBool,
     ) -> Result<String, GeminiError>;
+    /// Asks a question that reads no file for JSON, on the backend's fast
+    /// model when it has one (Antigravity's [`FAST_AGY_MODEL`]); the same
+    /// as [`Ai::generate_json`] otherwise.
+    fn generate_json_fast(
+        &mut self,
+        prompt: &str,
+        schema: &Value,
+        cancel: &AtomicBool,
+    ) -> Result<Value, GeminiError> {
+        self.generate_json(prompt, &[], schema, cancel)
+    }
+    /// Asks a question that reads no file for plain text, on the fast
+    /// model the same way.
+    fn generate_text_fast(
+        &mut self,
+        prompt: &str,
+        cancel: &AtomicBool,
+    ) -> Result<String, GeminiError> {
+        self.generate_text(prompt, &[], cancel)
+    }
     /// The backend's name, for the log.
     fn name(&self) -> &str;
     /// Cleans up what the job left with the backend (uploads, copies).
@@ -225,6 +245,14 @@ impl AgyAi {
         self.serial
     }
 
+    /// Runs `ask` with [`FAST_AGY_MODEL`] in place of the job's model.
+    fn with_fast<T>(&mut self, ask: impl FnOnce(&mut Self) -> T) -> T {
+        let model = std::mem::replace(&mut self.model, FAST_AGY_MODEL.to_owned());
+        let got = ask(self);
+        self.model = model;
+        got
+    }
+
     /// Writes `bytes` as the workspace file `name`, read-only.
     fn put(&mut self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
         let path = self.workspace.join(name);
@@ -375,6 +403,23 @@ impl Ai for AgyAi {
             Some(env) => env["response"].as_str().unwrap_or_default().to_owned(),
             None => stdout.trim().to_owned(),
         })
+    }
+
+    fn generate_json_fast(
+        &mut self,
+        prompt: &str,
+        schema: &Value,
+        cancel: &AtomicBool,
+    ) -> Result<Value, GeminiError> {
+        self.with_fast(|ai| ai.generate_json(prompt, &[], schema, cancel))
+    }
+
+    fn generate_text_fast(
+        &mut self,
+        prompt: &str,
+        cancel: &AtomicBool,
+    ) -> Result<String, GeminiError> {
+        self.with_fast(|ai| ai.generate_text(prompt, &[], cancel))
     }
 
     fn name(&self) -> &str {
@@ -539,6 +584,39 @@ impl Ai for FallbackAi {
         }
         let files = self.moved(files, cancel).map_err(|e| self.both(e))?;
         let got = self.secondary_mut().generate_text(prompt, &files, cancel);
+        got.map_err(|e| self.both(e))
+    }
+
+    fn generate_json_fast(
+        &mut self,
+        prompt: &str,
+        schema: &Value,
+        cancel: &AtomicBool,
+    ) -> Result<Value, GeminiError> {
+        if !self.switched {
+            match self.primary.generate_json_fast(prompt, schema, cancel) {
+                Err(e) if Self::switches(&e) => self.switch(e)?,
+                other => return other,
+            }
+        }
+        let got = self
+            .secondary_mut()
+            .generate_json_fast(prompt, schema, cancel);
+        got.map_err(|e| self.both(e))
+    }
+
+    fn generate_text_fast(
+        &mut self,
+        prompt: &str,
+        cancel: &AtomicBool,
+    ) -> Result<String, GeminiError> {
+        if !self.switched {
+            match self.primary.generate_text_fast(prompt, cancel) {
+                Err(e) if Self::switches(&e) => self.switch(e)?,
+                other => return other,
+            }
+        }
+        let got = self.secondary_mut().generate_text_fast(prompt, cancel);
         got.map_err(|e| self.both(e))
     }
 
@@ -1227,6 +1305,27 @@ mod tests {
             .generate_text("caption", &[], &AtomicBool::new(false))
             .unwrap();
         assert_eq!(got.trim(), "Buy now!");
+    }
+
+    /// The questions that read no video go to the fast model; the rest
+    /// keep the job's.
+    #[test]
+    fn text_only_questions_use_the_fast_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reply = r#"{"status":"SUCCESS","response":"Buy now!\n"}"#;
+        let prog = printing(tmp.path(), reply, 0);
+        let mut ai = agy(prog, &tmp.path().join("ws"));
+        let never = AtomicBool::new(false);
+        assert_eq!(
+            ai.generate_text_fast("caption", &never).unwrap().trim(),
+            "Buy now!"
+        );
+        let args = std::fs::read_to_string(tmp.path().join("args.txt")).unwrap();
+        assert!(args.contains(FAST_AGY_MODEL), "{args}");
+        ai.generate_text("caption", &[], &never).unwrap();
+        let args = std::fs::read_to_string(tmp.path().join("args.txt")).unwrap();
+        assert!(args.contains("gemini-4-carbon-medium"), "{args}");
+        assert!(!args.contains(FAST_AGY_MODEL), "{args}");
     }
 
     #[test]

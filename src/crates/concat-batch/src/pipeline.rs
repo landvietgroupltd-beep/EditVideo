@@ -40,7 +40,7 @@ use crate::cover::{self, Cover};
 use crate::cover_fit;
 use crate::download::{self, DownloadError};
 use crate::edges;
-use crate::fit::{self, Decision, Slot};
+use crate::fit::{self, Fit, Slot};
 use crate::gemini::GeminiError;
 use crate::job::{Gender, JobSpec, JobState, Progress, Source, Step};
 use crate::lang::LanguageProfile;
@@ -79,9 +79,6 @@ const STEPS: [Step; 9] = [
     Step::Caption,
 ];
 
-/// Rounds of fixing covers after the draft check; one more check follows
-/// the last.
-const VERIFY_ROUNDS: usize = 2;
 /// Share of a leftover's time inside a cover in its slot above which it is
 /// that cover's text peeking out rather than text no cover is on.
 const SAME_COVER_SHARE: f64 = 0.5;
@@ -109,8 +106,6 @@ const OUTPUT_WIDTH: u32 = 1080;
 const SCAN_WIDTH: u32 = 240;
 /// Frames the caption-edge search keeps decoded.
 const SCAN_CACHE: usize = 240;
-/// Speeds tried before going straight to the fastest.
-const SPEED_TRIES: u32 = 2;
 /// Review note suffixes produced while placing covers.
 const GROW_NOTE: &str = "ô chữ đã nới cho vừa chữ mới";
 const NO_ROOM_NOTE: &str = "ô chữ không đủ chỗ để nới";
@@ -493,6 +488,21 @@ impl Job<'_> {
         Ok(reply?)
     }
 
+    /// Asks the AI for JSON from a prompt that reads no file, on the
+    /// backend's fast model; a cancel during is a cancel.
+    fn ask_json_fast(
+        &mut self,
+        prompt: &str,
+        schema: &serde_json::Value,
+    ) -> Result<serde_json::Value, Stop> {
+        let env = &mut *self.env;
+        let reply = env.ai.generate_json_fast(prompt, schema, &env.cancel);
+        if self.cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        Ok(reply?)
+    }
+
     fn analyze(&mut self) -> Done {
         let source = self.file(Step::Download.file());
         let ai = self.env.ai.name().to_owned();
@@ -527,7 +537,7 @@ impl Job<'_> {
             ],
         );
         let schema = script::schema();
-        let reply = self.ask_json(&prompt, &[], &schema)?;
+        let reply = self.ask_json_fast(&prompt, &schema)?;
         let script = script::parse(reply, &analysis)?;
         write_json(&self.file(Step::Script.file()), &script)
     }
@@ -589,90 +599,66 @@ impl Job<'_> {
         let script = self.script()?;
         let duration = probe(&self.file(Step::Download.file()))?.duration;
         std::fs::create_dir_all(self.file("vo")).map_err(|e| e.to_string())?;
-        let mut out = VoiceFile::default();
         let count = analysis.voice.len();
-        // Where the line placed last ends: a line that does not fit may
-        // reach back to it, never over it unless the video ends first.
-        let mut prev_end = 0.0_f64;
+        let mut texts = Vec::with_capacity(count);
+        let mut slots = Vec::with_capacity(count);
         for (i, seg) in analysis.voice.iter().enumerate() {
-            if self.cancelled() {
-                return Err(Stop::Cancelled);
-            }
-            self.tell(
-                Step::Voice,
-                i as f32 / count.max(1) as f32,
-                &format!("reading line {} of {count}", i + 1),
-            );
-            let mut text = script
+            let text = script
                 .voice
                 .iter()
                 .find(|l| l.seg == i)
                 .map(|l| l.text.clone())
                 .ok_or(format!("the script has no line for segment {i}"))?;
             let next = analysis.voice.get(i + 1).map_or(duration, |n| n.start);
-            let slot = Slot {
+            texts.push(text);
+            slots.push(Slot {
                 start: seg.start,
                 end: seg.end,
                 room_after: (next - seg.end).max(0.0),
+            });
+        }
+        let voice = Voice {
+            voice_id: &voice_id,
+            language_code: &language,
+            model_id: &model,
+        };
+        let fitted = fit_lines(
+            &mut JobLines {
+                job: &mut *self,
+                voice,
+                analysis: &analysis,
+                read: 0,
+                count,
+            },
+            texts,
+            &slots,
+        )?;
+        let mut out = VoiceFile::default();
+        // Where the line placed last ends: a line that does not fit may
+        // reach back to it, never over it unless the video ends first.
+        let mut prev_end = 0.0_f64;
+        for (i, (line, slot)) in fitted.into_iter().zip(&slots).enumerate() {
+            let spoken = line.samples.len() as f64 / f64::from(elevenlabs::SAMPLE_RATE);
+            let next = analysis.voice.get(i + 1).map_or(duration, |n| n.start);
+            let start = if line.too_long {
+                // The line as it is beats no video: a person looks at it.
+                out.review
+                    .push(format!("{} line does not fit", mmss(slot.start)));
+                review_start(slot, spoken, prev_end, next, duration)
+            } else {
+                slot.start
             };
-            let voice = Voice {
-                voice_id: &voice_id,
-                language_code: &language,
-                model_id: &model,
-            };
-            let (mut speed, mut stretched, mut rewrites, mut tries) = (1.0_f32, false, 0, 0);
-            let mut samples = self.speak(&text, &voice, speed)?;
-            let start = loop {
-                let spoken = samples.len() as f64 / f64::from(elevenlabs::SAMPLE_RATE);
-                match fit::decide(&slot, spoken, speed, stretched, rewrites) {
-                    Decision::Place { start } => break start,
-                    Decision::Speak { speed: faster } => {
-                        tries += 1;
-                        // Each read is a little shorter than the last asked
-                        // for; after a couple, go straight to the fastest.
-                        speed = if tries >= SPEED_TRIES { 1.2 } else { faster };
-                        samples = self.speak(&text, &voice, speed)?;
-                    }
-                    Decision::Stretch { ratio } => {
-                        samples = shorten(&samples, ratio);
-                        stretched = true;
-                    }
-                    Decision::Rewrite => {
-                        rewrites += 1;
-                        let budget = slot.end - slot.start + slot.room_after;
-                        let seconds = (budget - 0.5 * f64::from(rewrites)).max(0.5);
-                        match self.rewrite(&analysis, i, seconds) {
-                            Ok(shorter) => text = shorter,
-                            Err(Stop::Cancelled) => return Err(Stop::Cancelled),
-                            Err(why) => {
-                                // The line as it is beats no video: a person
-                                // looks at it instead.
-                                log::warn!("rewriting segment {i} failed: {why:?}");
-                                out.review
-                                    .push(format!("{} line does not fit", mmss(seg.start)));
-                                break review_start(&slot, spoken, prev_end, next, duration);
-                            }
-                        }
-                        (speed, stretched, tries) = (1.0, false, 0);
-                        samples = self.speak(&text, &voice, speed)?;
-                    }
-                    Decision::NeedsReview(why) => {
-                        out.review.push(why);
-                        break review_start(&slot, spoken, prev_end, next, duration);
-                    }
-                }
-            };
-            prev_end = start + samples.len() as f64 / f64::from(elevenlabs::SAMPLE_RATE);
+            prev_end = start + spoken;
             let file = format!("vo/{i}.wav");
             write_file(
                 &self.file(&file),
-                &wav_bytes(&samples, elevenlabs::SAMPLE_RATE),
+                &wav_bytes(&line.samples, elevenlabs::SAMPLE_RATE),
             )?;
             out.lines.push(PlacedLine {
                 seg: i,
                 start,
                 file,
-                text,
+                text: line.text,
             });
         }
         write_json(&self.file(Step::Voice.file()), &out)
@@ -693,13 +679,34 @@ impl Job<'_> {
         })
     }
 
-    /// Segment `seg` written again by Gemini to be said in `seconds`.
-    fn rewrite(&mut self, analysis: &Analysis, seg: usize, seconds: f64) -> Result<String, Stop> {
-        let mut one = analysis.clone();
-        one.voice = vec![analysis.voice[seg].clone()];
-        one.texts.clear();
-        let shown = serde_json::to_string_pretty(&one).map_err(|e| e.to_string())?;
-        let seconds = format!("seg 0: {seconds:.1} s");
+    /// The segments of `long`, each with the seconds it must be said in,
+    /// written again shorter in one question on the fast model: the new
+    /// lines, by segment.
+    fn rewrite_all(
+        &mut self,
+        analysis: &Analysis,
+        long: &[(usize, f64)],
+    ) -> Result<Vec<(usize, String)>, Stop> {
+        let mut some = analysis.clone();
+        some.voice = long
+            .iter()
+            .map(|&(seg, _)| {
+                analysis
+                    .voice
+                    .get(seg)
+                    .cloned()
+                    .ok_or(format!("no voice segment {seg}"))
+            })
+            .collect::<Result<_, _>>()?;
+        some.texts.clear();
+        let shown = serde_json::to_string_pretty(&some).map_err(|e| e.to_string())?;
+        // The segments asked about are segments 0, 1, ... of `some`.
+        let seconds = long
+            .iter()
+            .enumerate()
+            .map(|(n, &(_, s))| format!("seg {n}: {s:.1} s"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let profile = &self.env.profile;
         let prompt = self.prompt(
             "script",
@@ -711,16 +718,21 @@ impl Job<'_> {
             ],
         );
         let schema = script::schema();
-        let mut reply = self.ask_json(&prompt, &[], &schema)?;
-        // Only the voice line is asked for; texts are not this call's.
+        let mut reply = self.ask_json_fast(&prompt, &schema)?;
+        // Only the voice lines are asked for; texts are not this call's.
         reply
             .as_object_mut()
             .ok_or("the rewrite reply is not an object".to_owned())?
             .insert("texts".into(), serde_json::json!([]));
-        // The one segment is segment 0 of `one`.
-        let line = script::parse(reply, &one)?.voice.remove(0);
-        log::info!("segment {seg} rewritten shorter");
-        Ok(line.text)
+        let lines = script::parse(reply, &some)?.voice;
+        log::info!(
+            "{} segment(s) rewritten shorter in one question",
+            long.len()
+        );
+        Ok(lines
+            .into_iter()
+            .filter_map(|l| long.get(l.seg).map(|&(seg, _)| (seg, l.text)))
+            .collect())
     }
 
     fn build(&mut self) -> Done {
@@ -878,6 +890,15 @@ impl Job<'_> {
     }
 
     fn verify(&mut self) -> Done {
+        if !self.spec.verify {
+            // The re-check is off: no draft and no question. The build's own
+            // review notes, kept in build.done, are the whole review.
+            log::info!(
+                "job {}: the AI re-check is off; the build's review stands",
+                self.spec.id
+            );
+            return write_json(&self.file(Step::Verify.file()), &ReviewFile::default());
+        }
         self.open_project()?;
         let source = self.file(Step::Download.file());
         let info = probe(&source)?;
@@ -891,62 +912,51 @@ impl Job<'_> {
         let draft = self.file("draft.mp4");
         let draft_height = even(f64::from(DRAFT_WIDTH) * f64::from(size.1) / f64::from(size.0));
         let mut review = Vec::new();
-        // What the last placing said of covers that had to grow or had no room.
+        // What the placing said of covers that had to grow or had no room.
         let mut grown_notes = Vec::new();
         let mut replaced_covers = false;
-        for round in 0..=VERIFY_ROUNDS {
-            if self.cancelled() {
-                return Err(Stop::Cancelled);
-            }
-            let share = round as f32 / (VERIFY_ROUNDS + 1) as f32;
-            self.tell(Step::Verify, share, "exporting a draft to check");
-            let _ = std::fs::remove_file(&draft);
-            let spec = ExportSpec {
-                output: draft.to_string_lossy().into_owned(),
-                width: Some(DRAFT_WIDTH),
-                height: Some(draft_height),
-                codec: Some("h264".into()),
-                preset: Some("veryfast".into()),
-                crf: Some(28),
-                ..ExportSpec::default()
-            };
-            let began = Instant::now();
-            self.export_and_wait(spec, Step::Verify)?;
-            log::info!(
-                "verify round {round}: draft exported in {:.1} s",
-                began.elapsed().as_secs_f64()
-            );
-            let ai = self.env.ai.name().to_owned();
-            self.tell(
-                Step::Verify,
-                share,
-                &format!("asking {ai} what old text is left"),
-            );
-            let video = self.upload(&draft)?;
-            let prompt = self.prompt(
-                "verify",
-                &[("text_language", &self.env.profile.gemini_text_language)],
-            );
-            let schema = analysis::texts_schema();
-            let began = Instant::now();
-            let reply = self.ask_json(&prompt, std::slice::from_ref(&video), &schema)?;
-            log::info!(
-                "verify round {round}: {ai} answered in {:.1} s",
-                began.elapsed().as_secs_f64()
-            );
-            let leftovers = leftovers(analysis::parse(reply, info.duration)?, round);
-            if leftovers.is_empty() {
-                log::info!("no old text left after {round} round(s)");
-                break;
-            }
-            if round == VERIFY_ROUNDS {
-                review.extend(
-                    leftovers
-                        .iter()
-                        .map(|t| format!("{} chữ cũ còn sót", mmss(t.start))),
-                );
-                break;
-            }
+        // One round: one draft, one answer, and what it found covered
+        // without another check.
+        let round = 0;
+        self.tell(Step::Verify, 0.0, "exporting a draft to check");
+        let _ = std::fs::remove_file(&draft);
+        let spec = ExportSpec {
+            output: draft.to_string_lossy().into_owned(),
+            width: Some(DRAFT_WIDTH),
+            height: Some(draft_height),
+            codec: Some("h264".into()),
+            preset: Some("veryfast".into()),
+            crf: Some(28),
+            ..ExportSpec::default()
+        };
+        let began = Instant::now();
+        self.export_and_wait(spec, Step::Verify)?;
+        log::info!(
+            "verify round {round}: draft exported in {:.1} s",
+            began.elapsed().as_secs_f64()
+        );
+        let ai = self.env.ai.name().to_owned();
+        self.tell(
+            Step::Verify,
+            0.5,
+            &format!("asking {ai} what old text is left"),
+        );
+        let video = self.upload(&draft)?;
+        let prompt = self.prompt(
+            "verify",
+            &[("text_language", &self.env.profile.gemini_text_language)],
+        );
+        let schema = analysis::texts_schema();
+        let began = Instant::now();
+        let reply = self.ask_json(&prompt, std::slice::from_ref(&video), &schema)?;
+        log::info!(
+            "verify round {round}: {ai} answered in {:.1} s",
+            began.elapsed().as_secs_f64()
+        );
+        let leftovers = leftovers(analysis::parse(reply, info.duration)?, round);
+        if leftovers.is_empty() {
+            log::info!("no old text left after the build");
+        } else {
             log::info!("{} leftover text(s) in round {round}", leftovers.len());
             let began = Instant::now();
             let placed_before = kept.covers.len();
@@ -1115,7 +1125,7 @@ impl Job<'_> {
             ],
         );
         let env = &mut *self.env;
-        let text = env.ai.generate_text(&prompt, &[], &env.cancel);
+        let text = env.ai.generate_text_fast(&prompt, &env.cancel);
         if self.cancelled() {
             return Err(Stop::Cancelled);
         }
@@ -1146,6 +1156,124 @@ fn review_start(slot: &Slot, spoken: f64, prev_end: f64, next: f64, duration: f6
         start = duration - spoken;
     }
     start.max(0.0)
+}
+
+/// What the voice step asks of the world: ElevenLabs to read a line, and
+/// the AI to write lines shorter.
+trait Lines {
+    /// Segment `seg`'s line read aloud as `text`.
+    fn speak(&mut self, seg: usize, text: &str) -> Result<Vec<f32>, Stop>;
+    /// The segments of `long` (each with the seconds it must be said in)
+    /// written again shorter, all in one question: the new lines, by
+    /// segment.
+    fn rewrite(&mut self, long: &[(usize, f64)]) -> Result<Vec<(usize, String)>, Stop>;
+}
+
+/// The voice step's [`Lines`]: ElevenLabs in the profile's voice at its
+/// own pace, and the job's AI for the one rewrite.
+struct JobLines<'j, 'a> {
+    job: &'j mut Job<'a>,
+    voice: Voice<'j>,
+    analysis: &'j Analysis,
+    /// Reads so far, for the progress bar.
+    read: usize,
+    /// Lines in all.
+    count: usize,
+}
+
+impl Lines for JobLines<'_, '_> {
+    fn speak(&mut self, seg: usize, text: &str) -> Result<Vec<f32>, Stop> {
+        if self.job.cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        self.job.tell(
+            Step::Voice,
+            self.read as f32 / self.count.max(1) as f32,
+            &format!("reading line {} of {}", seg + 1, self.count),
+        );
+        self.read += 1;
+        self.job.speak(text, &self.voice, 1.0)
+    }
+
+    fn rewrite(&mut self, long: &[(usize, f64)]) -> Result<Vec<(usize, String)>, Stop> {
+        if self.job.cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        self.job.tell(
+            Step::Voice,
+            self.read as f32 / self.count.max(1) as f32,
+            &format!("writing {} line(s) shorter", long.len()),
+        );
+        self.job.rewrite_all(self.analysis, long)
+    }
+}
+
+/// A line read and fitted to its slot.
+#[derive(Debug)]
+struct FittedLine {
+    /// What it says, after any rewrite.
+    text: String,
+    /// Its sound, sped up where it had to be.
+    samples: Vec<f32>,
+    /// Too long even at [`fit::MAX_TEMPO`]: kept, for a person to look at.
+    too_long: bool,
+}
+
+/// Reads `texts` and fits each to its slot of `slots` without loops: every
+/// line read once; every line that is too long rewritten in one question
+/// and read again; what is still too long sped up by at most
+/// [`fit::MAX_TEMPO`], and past that kept as it is at that pace and
+/// marked. No line is read more than twice and the AI is asked at most
+/// once. A failed rewrite keeps the lines as they were.
+fn fit_lines(
+    lines: &mut dyn Lines,
+    texts: Vec<String>,
+    slots: &[Slot],
+) -> Result<Vec<FittedLine>, Stop> {
+    let spoken = |samples: &[f32]| samples.len() as f64 / f64::from(elevenlabs::SAMPLE_RATE);
+    let mut out = Vec::with_capacity(texts.len());
+    for (i, text) in texts.into_iter().enumerate() {
+        let samples = lines.speak(i, &text)?;
+        out.push(FittedLine {
+            text,
+            samples,
+            too_long: false,
+        });
+    }
+    // Asked for a little under the room, as a rewrite tends to run over.
+    let long: Vec<(usize, f64)> = out
+        .iter()
+        .zip(slots)
+        .enumerate()
+        .filter(|(_, (line, slot))| spoken(&line.samples) > fit::budget(slot))
+        .map(|(i, (_, slot))| (i, (fit::budget(slot) - 0.5).max(0.5)))
+        .collect();
+    if !long.is_empty() {
+        match lines.rewrite(&long) {
+            Ok(shorter) => {
+                for (i, text) in shorter {
+                    let asked = long.iter().any(|&(seg, _)| seg == i);
+                    if let Some(line) = out.get_mut(i).filter(|l| asked && l.text != text) {
+                        line.samples = lines.speak(i, &text)?;
+                        line.text = text;
+                    }
+                }
+            }
+            Err(Stop::Cancelled) => return Err(Stop::Cancelled),
+            Err(why) => log::warn!("rewriting {} long line(s) failed: {why:?}", long.len()),
+        }
+    }
+    for (line, slot) in out.iter_mut().zip(slots) {
+        match fit::fit_after_rewrite(slot, spoken(&line.samples)) {
+            Fit::Fits => {}
+            Fit::SpeedUp { tempo } => line.samples = shorten(&line.samples, 1.0 / tempo),
+            Fit::TooLong => {
+                line.samples = shorten(&line.samples, 1.0 / fit::MAX_TEMPO);
+                line.too_long = true;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A fraction a progress bar can show: NaN and infinities are 0.
@@ -2276,6 +2404,7 @@ mod tests {
             gemini_model: "gemini-x".into(),
             ai_backend: AiBackend::ApiKey,
             agy_model: "gemini-4-carbon-medium".into(),
+            verify: false,
         }
     }
 
@@ -2940,6 +3069,142 @@ mod tests {
             other => panic!("expected Failed, got {other:?}"),
         }
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// With the re-check off (the default), Verify exports no draft and
+    /// asks no AI: verify.json is written at once and the build's own
+    /// review notes are the review.
+    #[test]
+    fn verify_off_exports_nothing_and_asks_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, seen) = stand_in(|_, _| refuse());
+        let spec = spec(tmp.path());
+        assert!(!spec.verify);
+        let duck = "00:00 không giảm được nhạc nền";
+        done(
+            &spec,
+            &[
+                (Step::Download, "not a video".into()),
+                (Step::Analyze, serde_json::to_string(&analysis()).unwrap()),
+                (Step::Script, script("Hello po")),
+                (Step::Isolate, "wav".into()),
+                (Step::Voice, r#"{"lines":[],"review":[]}"#.into()),
+                (Step::Build, format!(r#"{{"review":["{duck}"]}}"#)),
+                (Step::Export, "exports/j1-ph.mp4".into()),
+                (Step::Caption, "Buy now".into()),
+            ],
+        );
+        let mut env = env(tmp.path(), &base);
+        let began = Instant::now();
+        let (state, reports) = run_collecting(&spec, &mut env);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_eq!(state, JobState::NeedsReview(vec![duck.into()]));
+        assert!(
+            reports
+                .iter()
+                .any(|p| p.step == Step::Verify && p.fraction >= 1.0),
+            "{reports:?}"
+        );
+        let batch = spec.project_dir.join("batch");
+        let kept: ReviewFile = read_json(&batch.join(Step::Verify.file())).unwrap();
+        assert!(kept.review.is_empty() && !kept.replaced_covers);
+        assert!(!batch.join("draft.mp4").exists());
+        // No request reached the AI.
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// One second of sound per word, and the rewrite's answers by segment;
+    /// every call counted.
+    struct FakeLines {
+        speaks: Vec<usize>,
+        rewrites: Vec<Vec<(usize, f64)>>,
+        fail_rewrite: bool,
+    }
+
+    impl Lines for FakeLines {
+        fn speak(&mut self, seg: usize, text: &str) -> Result<Vec<f32>, Stop> {
+            self.speaks.push(seg);
+            let words = text.split_whitespace().count();
+            Ok(vec![0.0; words * elevenlabs::SAMPLE_RATE as usize])
+        }
+
+        fn rewrite(&mut self, long: &[(usize, f64)]) -> Result<Vec<(usize, String)>, Stop> {
+            self.rewrites.push(long.to_vec());
+            if self.fail_rewrite {
+                return Err(Stop::Failed("no".into()));
+            }
+            Ok(long
+                .iter()
+                .map(|&(seg, _)| {
+                    let text = match seg {
+                        1 => "a b c d e",
+                        2 => "a b c d e f g",
+                        _ => "a b",
+                    };
+                    (seg, text.to_owned())
+                })
+                .collect())
+        }
+    }
+
+    fn fake_lines(fail_rewrite: bool) -> FakeLines {
+        FakeLines {
+            speaks: Vec::new(),
+            rewrites: Vec::new(),
+            fail_rewrite,
+        }
+    }
+
+    #[test]
+    fn long_lines_are_rewritten_in_one_question_then_sped_up() {
+        let slots: Vec<Slot> = (0..4)
+            .map(|i| Slot {
+                start: f64::from(i) * 5.0,
+                end: f64::from(i) * 5.0 + 4.0,
+                room_after: 0.0,
+            })
+            .collect();
+        let texts = ["a b", "a b c d e f", "a b c d e f g h", "a b c d e"]
+            .map(String::from)
+            .to_vec();
+        let mut lines = fake_lines(false);
+        let got = fit_lines(&mut lines, texts.clone(), &slots).unwrap();
+        // One question for the three long lines, each asked a little under
+        // its four seconds.
+        assert_eq!(lines.rewrites, vec![vec![(1, 3.5), (2, 3.5), (3, 3.5)]]);
+        // Never more than two reads a line.
+        for seg in 0..4 {
+            let reads = lines.speaks.iter().filter(|&&s| s == seg).count();
+            assert!(reads <= 2, "segment {seg} read {reads} times");
+        }
+        assert_eq!(lines.speaks, [0, 1, 2, 3, 1, 2, 3]);
+        let rate = elevenlabs::SAMPLE_RATE as usize;
+        // Fits as written.
+        assert_eq!((got[0].samples.len(), got[0].too_long), (2 * rate, false));
+        // Five seconds rewritten into four: a quarter faster fits.
+        assert_eq!(got[1].text, "a b c d e");
+        assert_eq!((got[1].samples.len(), got[1].too_long), (4 * rate, false));
+        // Seven seconds: a quarter faster is not enough; kept and marked.
+        assert!(got[2].too_long);
+        assert_eq!(got[2].samples.len(), 7 * rate * 4 / 5);
+        // Rewritten short enough to fit.
+        assert_eq!((got[3].samples.len(), got[3].too_long), (2 * rate, false));
+
+        // Nothing too long: no question at all.
+        let mut lines = fake_lines(false);
+        fit_lines(&mut lines, vec!["a".into(), "b c".into()], &slots[..2]).unwrap();
+        assert!(lines.rewrites.is_empty());
+        assert_eq!(lines.speaks, [0, 1]);
+
+        // A failed rewrite keeps the lines, sped up or marked, and asks no
+        // more.
+        let mut lines = fake_lines(true);
+        let got = fit_lines(&mut lines, texts, &slots).unwrap();
+        assert_eq!(lines.rewrites.len(), 1);
+        assert_eq!(lines.speaks, [0, 1, 2, 3]);
+        assert!(got[1].too_long && got[2].too_long);
+        assert!(!got[3].too_long);
+        assert_eq!(got[3].samples.len(), 4 * rate);
     }
 
     #[test]

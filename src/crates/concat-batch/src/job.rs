@@ -50,6 +50,11 @@ pub struct JobSpec {
     /// The model Antigravity answers with.
     #[serde(default = "default_agy_model")]
     pub agy_model: String,
+    /// Whether the Verify step exports a draft and asks the AI what old
+    /// text still shows (one round). Off by default, and for a job file
+    /// written before there was a choice: the build's own review stands.
+    #[serde(default)]
+    pub verify: bool,
 }
 
 /// The Gemini API model a job uses when none is named: a Flash model the
@@ -57,6 +62,10 @@ pub struct JobSpec {
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash";
 /// The Antigravity model a job uses when none is named.
 pub const DEFAULT_AGY_MODEL: &str = "gemini-4-carbon-medium";
+/// The Antigravity model the questions that read no video are asked with
+/// (the script, the rewrites, the caption): a lighter model answers them
+/// in seconds. The video's own analysis keeps the job's model.
+pub const FAST_AGY_MODEL: &str = "gemini-4-carbon-low";
 
 fn default_gemini_model() -> String {
     DEFAULT_GEMINI_MODEL.to_owned()
@@ -191,6 +200,7 @@ mod tests {
                 gemini_model: "gemini-2.5-pro".into(),
                 ai_backend: AiBackend::ApiKey,
                 agy_model: "gemini-4-carbon-low".into(),
+                verify: true,
             };
             let text = serde_json::to_string(&spec).unwrap();
             assert_eq!(serde_json::from_str::<JobSpec>(&text).unwrap(), spec);
@@ -204,6 +214,17 @@ mod tests {
         assert_eq!(spec.ai_backend, AiBackend::Auto);
         assert_eq!(spec.agy_model, "gemini-4-carbon-medium");
         assert_eq!(spec.gemini_model, "gemini-3.5-flash");
+        assert!(!spec.verify);
+    }
+
+    /// A job file from before the choice does not re-check with the AI.
+    #[test]
+    fn a_job_file_without_verify_does_not_verify() {
+        let old = r#"{"id":"j","source":{"Url":"https://fb.watch/x"},"language":"ph","gender":"Female","project_dir":"p","ai_backend":"Antigravity","agy_model":"gemini-4-carbon-medium"}"#;
+        let spec: JobSpec = serde_json::from_str(old).unwrap();
+        assert!(!spec.verify);
+        let on = r#"{"id":"j","source":{"File":"a.mp4"},"language":"ph","gender":"Male","project_dir":"p","verify":true}"#;
+        assert!(serde_json::from_str::<JobSpec>(on).unwrap().verify);
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! Settings › Batch: which AI batch jobs ask (the person's Antigravity,
 //! the Gemini API under their key, or the first with the second behind
 //! it), the models of each, the Facebook cookies, the work folder, how
-//! many videos run at once, and the downloader's update.
+//! many videos run at once, whether the jobs re-check with the AI, and the
+//! downloader's update.
 //!
 //! Everything that waits on a program or the network - finding
 //! Antigravity and reading its quota and models, listing the key's
@@ -70,6 +71,8 @@ pub enum BatchSettingsMsg {
     FolderChosen(PathBuf),
     /// An index into 1..=MAX_CONCURRENCY.
     ConcurrencyChanged(i32),
+    /// The AI re-check switched on or off.
+    VerifyChanged(bool),
     UpdateDownloader,
     /// `yt-dlp -U`'s last line, or why it failed.
     DownloaderUpdated(Result<String, String>),
@@ -280,6 +283,14 @@ impl BatchSettings {
                 studio.prefs.batch_concurrency = Some(count);
                 Self::save(studio);
             }
+            BatchSettingsMsg::VerifyChanged(on) => {
+                log::info!(
+                    "settings: Batch AI re-check {}",
+                    if on { "on" } else { "off" }
+                );
+                studio.prefs.batch_verify = on;
+                Self::save(studio);
+            }
             BatchSettingsMsg::UpdateDownloader => {
                 if self.updating {
                     return;
@@ -453,6 +464,7 @@ impl BatchSettings {
                 .into(),
             folder: settings.root.display().to_string().into(),
             concurrency: settings.concurrency as i32,
+            verify: settings.verify,
             updating: self.updating,
             updater_status: self.updater_line.as_str().into(),
         }

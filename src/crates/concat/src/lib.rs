@@ -2762,6 +2762,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         app.on_settings_batch_concurrency_changed(on_window!(|state, index: i32| {
             state.handle(batch(B::ConcurrencyChanged(index)));
         }));
+        app.on_settings_batch_verify_changed(on_window!(|state, on: bool| {
+            state.handle(batch(B::VerifyChanged(on)));
+        }));
         app.on_settings_batch_update_downloader(on_window!(|state| {
             state.handle(batch(B::UpdateDownloader));
         }));

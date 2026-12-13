@@ -189,6 +189,8 @@
   "batch.settings.update": "Update downloader",
   "batch.settings.updateFailed": "The downloader could not be updated: {0}",
   "batch.settings.updating": "Updating…",
+  "batch.settings.verify": "Re-check with AI (slower)",
+  "batch.settings.verifyHint": "After the build, export a draft and ask the AI which old text still shows, then cover it. Adds a few minutes to each video.",
   "batch.sourcePasted": "Page source pasted ({0})",
   "batch.sourceRefused": "The page source could not be used: {0}",
   "batch.startEdit": "Start edit",

@@ -91,6 +91,9 @@ export struct BatchSettingsData {
     folder: string,
     /// 1 to 6
     concurrency: int,
+    /// each job re-checks its covers with the AI: a draft export and one
+    /// more answer; off by default
+    verify: bool,
     updating: bool,
     /// yt-dlp -U's last line
     updater-status: string,
@@ -759,6 +762,7 @@ export component SettingsDialog inherits Sheet {
     callback batch-clear-cookies();
     callback batch-choose-folder();
     callback batch-concurrency-changed(index: int);
+    callback batch-verify-changed(on: bool);
     callback batch-update-downloader();
     callback server-enabled-changed(on: bool);
     callback server-host-edited(text: string);
@@ -1651,6 +1655,18 @@ export component SettingsDialog inherits Sheet {
                     choice: root.data.batch.concurrency - 1;
                     open: false;
                     chose(index) => { root.batch-concurrency-changed(index); }
+                }
+
+                // Off by default: a draft export and one more answer from
+                // the AI add minutes to every video.
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("batch.settings.verify");
+                    hint: I18n.t("batch.settings.verifyHint");
+                    switchable: true;
+                    on: root.data.batch.verify;
+                    open: false;
+                    switched(on) => { root.batch-verify-changed(on); }
                 }
 
                 DialogSection {
