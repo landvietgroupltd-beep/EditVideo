@@ -5,9 +5,10 @@
 //!
 //! The old words are hidden under a rounded box in their own background
 //! colour, with the new words on it: one title clip whose plate is the
-//! box. The box is Gemini's, grown 4 % of its size on each side so the old
-//! letters' edges do not peek out, and the words are sized down until the
-//! painter says they fit in it.
+//! box. The box is the old words' plate as the source frame shows it
+//! (Gemini's box when no plate is found), grown 4 % of its size on each
+//! side so the old letters' edges do not peek out, and the words are sized
+//! down until the painter says they fit in it.
 //!
 //! Units, as the document stores them: `max_width` and `offset_x` are
 //! fractions of the frame's width; `max_height`, `offset_y`, `font_size`

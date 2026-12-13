@@ -84,6 +84,13 @@ const VERIFY_ROUNDS: usize = 2;
 /// Overlap, in time and in box, above which a leftover is an existing
 /// cover's text peeking out rather than text no cover is on.
 const SAME_COVER_IOU: f64 = 0.5;
+/// Two captions whose boxes overlap by more than this share of the smaller
+/// one sit in one caption slot: one ends before the next starts, and they
+/// share a colour.
+const SLOT_OVERLAP: f64 = 0.3;
+/// Plates in one slot whose edges are all this close, in per-mille, are
+/// one plate: both covers take the box around the two.
+const SNAP: u16 = 20;
 /// How much a cover grows when text still peeks out of it.
 const GROW_LEFTOVER: f64 = 0.04;
 /// A box over this much of the frame, in per-mille squared, cannot be
@@ -871,19 +878,17 @@ impl Job<'_> {
                             .iter()
                             .filter(|n| !n.keep)
                             .chain(leftovers.iter());
-                        let (lower, upper) = neighbour_bounds(&t, neighbours, info.duration);
                         let cancel = &*self.env.cancel;
-                        let (start, end, bg) = refine_text(
-                            &mut |s| frame_unless_cancelled(&mut frames, cancel, s),
-                            info.fps(),
-                            &t,
-                            lower,
-                            upper,
-                        );
+                        let mut frame = |s| frame_unless_cancelled(&mut frames, cancel, s);
+                        let known: Vec<[u8; 3]> =
+                            kept.covers.iter().filter_map(|c| rgb_of(&c.bg)).collect();
+                        let t = locate_text(&mut frame, &t, &known);
+                        let (lower, upper) = neighbour_bounds(&t, neighbours, info.duration);
+                        let (start, end) = refine_text(&mut frame, info.fps(), &t, lower, upper);
                         if self.cancelled() {
                             return Err(Stop::Cancelled);
                         }
-                        kept.covers.push(entry_of(&t, start, end, bg, words));
+                        kept.covers.push(entry_of(&t, start, end, words));
                     }
                 }
             }
@@ -1271,23 +1276,108 @@ fn hex_of(rgb: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
 }
 
-/// A text's frame-accurate span and the colour behind it: Gemini's colour
-/// when the frame in the middle of its time shows it on the box's border,
-/// otherwise the colour sampled there.
+/// `t` with the box and colour the source shows for it, from the frame in
+/// the middle of its time: Gemini's boxes miss the plate and its colours
+/// are guesses. The plate is looked for (see [`edges::locate_box`]) in
+/// Gemini's colour, then in the colour on the box's border, then in
+/// `known`'s colours (other captions' plates, latest first); the colour
+/// kept is the found plate's own, sampled from its border. With no plate
+/// found, Gemini's box stays, in Gemini's colour when the frame shows it
+/// there, otherwise in the colour sampled there; with no frame, Gemini's
+/// box and colour, or black.
+fn locate_text(
+    frames: &mut dyn FnMut(f64) -> Option<edges::Frame>,
+    t: &ScreenText,
+    known: &[[u8; 3]],
+) -> ScreenText {
+    let mut out = t.clone();
+    let given = rgb_of(&t.bg_color);
+    let Some(frame) = frames((t.start + t.end) / 2.0) else {
+        out.bg_color = hex_of(given.unwrap_or([0, 0, 0]));
+        return out;
+    };
+    let sampled = edges::sample_bg(&frame, t.box_permille);
+    let colours = given
+        .into_iter()
+        .chain([sampled])
+        .chain(known.iter().rev().copied());
+    for colour in colours {
+        if let Some(found) = edges::locate_box(&frame, t.box_permille, colour) {
+            out.box_permille = found;
+            out.bg_color = hex_of(edges::sample_bg(&frame, found));
+            return out;
+        }
+    }
+    let bg = match given {
+        Some(bg) if edges::box_present(&frame, t.box_permille, bg) => bg,
+        _ => sampled,
+    };
+    out.bg_color = hex_of(bg);
+    out
+}
+
+/// Makes captions in one slot (see [`slot_overlap`]) agree, in order: a
+/// colour one shade off an earlier one's becomes it, and plates whose
+/// edges are all within [`SNAP`] both take the box around the two, so
+/// the slot's covers neither change shade nor jitter.
+fn settle_slots(texts: &mut [ScreenText]) {
+    for i in 1..texts.len() {
+        for j in 0..i {
+            let (a, b) = (texts[j].box_permille, texts[i].box_permille);
+            if slot_overlap(a, b) <= SLOT_OVERLAP {
+                continue;
+            }
+            if let (Some(earlier), Some(this)) =
+                (rgb_of(&texts[j].bg_color), rgb_of(&texts[i].bg_color))
+                && edges::same_colour(earlier, this)
+            {
+                texts[i].bg_color = texts[j].bg_color.clone();
+            }
+            let close = a.iter().zip(b).all(|(&p, q)| p.abs_diff(q) <= SNAP)
+                && (a[0] + a[2]).abs_diff(b[0] + b[2]) <= SNAP
+                && (a[1] + a[3]).abs_diff(b[1] + b[3]) <= SNAP;
+            if close {
+                let union = union(a, b);
+                texts[i].box_permille = union;
+                texts[j].box_permille = union;
+            }
+        }
+    }
+}
+
+/// The box around both `a` and `b`.
+fn union(a: [u16; 4], b: [u16; 4]) -> [u16; 4] {
+    let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+    let (x1, y1) = (
+        (a[0] + a[2]).max(b[0] + b[2]),
+        (a[1] + a[3]).max(b[1] + b[3]),
+    );
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+/// How much two `[x, y, w, h]` boxes overlap, over the smaller one's area:
+/// a short caption inside a long one's plate is in its slot, though their
+/// IoU is small.
+fn slot_overlap(a: [u16; 4], b: [u16; 4]) -> f64 {
+    let [ax, ay, aw, ah] = a.map(f64::from);
+    let [bx, by, bw, bh] = b.map(f64::from);
+    let w = ((ax + aw).min(bx + bw) - ax.max(bx)).max(0.0);
+    let h = ((ay + ah).min(by + bh) - ay.max(by)).max(0.0);
+    let smaller = (aw * ah).min(bw * bh);
+    if smaller > 0.0 { w * h / smaller } else { 0.0 }
+}
+
+/// A located text's (see [`locate_text`]) frame-accurate span, inside
+/// `lower..=upper`.
 fn refine_text(
     frames: &mut dyn FnMut(f64) -> Option<edges::Frame>,
     fps: f64,
     t: &ScreenText,
     lower: f64,
     upper: f64,
-) -> (f64, f64, [u8; 3]) {
-    let given = rgb_of(&t.bg_color);
-    let bg = match (frames((t.start + t.end) / 2.0), given) {
-        (Some(frame), Some(bg)) if edges::box_present(&frame, t.box_permille, bg) => bg,
-        (Some(frame), _) => edges::sample_bg(&frame, t.box_permille),
-        (None, given) => given.unwrap_or([0, 0, 0]),
-    };
-    let (start, end) = edges::refine(
+) -> (f64, f64) {
+    let bg = rgb_of(&t.bg_color).unwrap_or([0, 0, 0]);
+    edges::refine(
         frames,
         fps,
         t.start,
@@ -1296,11 +1386,11 @@ fn refine_text(
         bg,
         lower,
         upper,
-    );
-    (start, end, bg)
+    )
 }
 
-fn entry_of(t: &ScreenText, start: f64, end: f64, bg: [u8; 3], text: String) -> CoverEntry {
+/// A located text's (see [`locate_text`]) cover.
+fn entry_of(t: &ScreenText, start: f64, end: f64, text: String) -> CoverEntry {
     let fg = if rgb_of(&t.text_color).is_some() {
         t.text_color.clone()
     } else {
@@ -1310,16 +1400,17 @@ fn entry_of(t: &ScreenText, start: f64, end: f64, bg: [u8; 3], text: String) -> 
         start,
         end,
         box_permille: t.box_permille,
-        bg: hex_of(bg),
+        bg: rgb_of(&t.bg_color).map_or_else(|| "#000000".into(), hex_of),
         fg,
         text,
         text_original: t.text_original.clone(),
     }
 }
 
-/// The covers for every translated text: frame-accurate spans that stop at
-/// the neighbouring caption in the same place. A box too large to cover
-/// goes to `review` instead.
+/// The covers for every translated text: each on the plate the source
+/// shows, in the plate's colour, and frame-accurate spans that stop at the
+/// neighbouring caption in the same slot, so a slot never holds two covers
+/// at once. A box too large to cover goes to `review` instead.
 fn covers_for(
     analysis: &Analysis,
     script: &Script,
@@ -1337,7 +1428,7 @@ fn covers_for(
             Some((t, line.text.as_str()))
         })
         .collect();
-    let mut covers = Vec::new();
+    let mut located: Vec<(ScreenText, &str)> = Vec::new();
     for &(t, words) in &texts {
         if cancel.load(Ordering::Relaxed) {
             return Err(Stop::Cancelled);
@@ -1346,9 +1437,22 @@ fn covers_for(
             review.push(format!("{} chữ phủ quá nửa khung", mmss(t.start)));
             continue;
         }
-        let (lower, upper) = neighbour_bounds(t, texts.iter().map(|(n, _)| *n), info.duration);
-        let (start, end, bg) = refine_text(frames, info.fps(), t, lower, upper);
-        covers.push(entry_of(t, start, end, bg, words.to_owned()));
+        let known: Vec<[u8; 3]> = located
+            .iter()
+            .filter_map(|(n, _)| rgb_of(&n.bg_color))
+            .collect();
+        located.push((locate_text(frames, t, &known), words));
+    }
+    let (mut slots, words): (Vec<ScreenText>, Vec<&str>) = located.into_iter().unzip();
+    settle_slots(&mut slots);
+    let mut covers = Vec::new();
+    for (t, words) in slots.iter().zip(words) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Stop::Cancelled);
+        }
+        let (lower, upper) = neighbour_bounds(t, slots.iter(), info.duration);
+        let (start, end) = refine_text(frames, info.fps(), t, lower, upper);
+        covers.push(entry_of(t, start, end, words.to_owned()));
     }
     if cancel.load(Ordering::Relaxed) {
         return Err(Stop::Cancelled);
@@ -1370,8 +1474,8 @@ fn frame_unless_cancelled(
 }
 
 /// The limits [`edges::refine`] may not cross for `t`: the end of the
-/// caption before it in about the same box, and the start of the one
-/// after; 0 and `duration` when there is none.
+/// caption before it in the same slot (see [`slot_overlap`]), and the
+/// start of the one after; 0 and `duration` when there is none.
 fn neighbour_bounds<'a>(
     t: &ScreenText,
     all: impl Iterator<Item = &'a ScreenText>,
@@ -1379,7 +1483,7 @@ fn neighbour_bounds<'a>(
 ) -> (f64, f64) {
     let (mut lower, mut upper) = (0.0_f64, duration);
     for n in all {
-        if n.id == t.id || box_iou(n.box_permille, t.box_permille) <= SAME_COVER_IOU {
+        if n.id == t.id || slot_overlap(n.box_permille, t.box_permille) <= SLOT_OVERLAP {
             continue;
         }
         if n.start < t.start {
@@ -1956,13 +2060,7 @@ mod tests {
     }
 
     fn entry(start: f64, end: f64, b: [u16; 4]) -> CoverEntry {
-        entry_of(
-            &text("t1", start, end, b),
-            start,
-            end,
-            [255, 255, 255],
-            "Hi".into(),
-        )
+        entry_of(&text("t1", start, end, b), start, end, "Hi".into())
     }
 
     #[test]
@@ -2041,6 +2139,26 @@ mod tests {
         ];
         let ids: Vec<String> = leftovers(found, 1).into_iter().map(|t| t.id).collect();
         assert_eq!(ids, ["r1-1", "r1-2"]);
+    }
+
+    #[test]
+    fn one_slot_keeps_one_shade_and_one_box() {
+        let mut a = text("t1", 0.0, 1.0, [66, 692, 868, 135]);
+        a.bg_color = "#227800".into();
+        let mut b = text("t2", 1.0, 2.0, [75, 701, 850, 119]);
+        b.bg_color = "#237902".into();
+        let mut c = text("t3", 1.0, 2.0, [650, 100, 46, 23]);
+        c.bg_color = "#227800".into();
+        let mut texts = [a, b, c];
+        settle_slots(&mut texts);
+        assert_eq!(texts[1].bg_color, "#227800");
+        assert_eq!(texts[0].box_permille, [66, 692, 868, 135]);
+        assert_eq!(texts[1].box_permille, [66, 692, 868, 135]);
+        // Another place keeps its own box.
+        assert_eq!(texts[2].box_permille, [650, 100, 46, 23]);
+        // A short caption inside a long one's plate is in its slot.
+        assert!(slot_overlap([238, 754, 524, 93], [110, 714, 780, 95]) > SLOT_OVERLAP);
+        assert!(box_iou([238, 754, 524, 93], [110, 714, 780, 95]) < SAME_COVER_IOU);
     }
 
     #[test]
@@ -2188,5 +2306,129 @@ mod tests {
         cancel.store(false, Ordering::Relaxed);
         let got = covers_for(&a, &s, &info, &mut |_| None, &cancel, &mut review).unwrap();
         assert_eq!(got.len(), 1);
+    }
+
+    const PINK: [u8; 3] = [0x9d, 0x73, 0x72];
+    const PLATE_GREEN: [u8; 3] = [0x16, 0x6c, 0x0e];
+
+    /// A 240 by 426 scan frame of the f032 footage's shape: a pink
+    /// background and, when there is one, a green caption plate over
+    /// `plate` with two lines of white words on it.
+    fn caption_frame(plate: Option<[u16; 4]>) -> edges::Frame {
+        let (w, h) = (240u32, 426u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for row in 0..h {
+            for col in 0..w {
+                let (px, py) = (col * 1000 / w, row * 1000 / h);
+                let colour = match plate.map(|p| p.map(u32::from)) {
+                    Some([x, y, bw, bh])
+                        if (x..x + bw).contains(&px) && (y..y + bh).contains(&py) =>
+                    {
+                        let (fx, fy) = ((px - x) * 100 / bw, (py - y) * 100 / bh);
+                        let words = (10..90).contains(&fx)
+                            && ((20..40).contains(&fy) || (60..80).contains(&fy));
+                        if words { [255, 255, 255] } else { PLATE_GREEN }
+                    }
+                    _ => PINK,
+                };
+                rgb.extend_from_slice(&colour);
+            }
+        }
+        edges::Frame {
+            width: w,
+            height: h,
+            rgb,
+        }
+    }
+
+    /// The f032 acceptance run: four captions one after another in the one
+    /// green plate near the bottom, Gemini's boxes for them smaller than
+    /// the plate or beside it, and the last one's colour wrong.
+    #[test]
+    fn successive_captions_in_one_plate_take_turns_and_its_colour() {
+        // The plates as the source shows them (scan of the real frames).
+        let early = [30, 700, 940, 115];
+        let one_line = [61, 692, 875, 125];
+        let two_lines = [83, 683, 828, 145];
+        let shown = |t: f64| match t {
+            t if t < 6.9 => None,
+            t if t < 10.8 => Some(early),
+            t if t < 14.8 => Some(one_line),
+            t if t < 18.8 => Some(two_lines),
+            _ => Some(one_line),
+        };
+        let pictures: Vec<(Option<[u16; 4]>, edges::Frame)> =
+            [None, Some(early), Some(one_line), Some(two_lines)]
+                .into_iter()
+                .map(|p| (p, caption_frame(p)))
+                .collect();
+        let duration = 22.633333;
+        let mut frames = |t: f64| {
+            if !(0.0..=duration).contains(&t) {
+                return None;
+            }
+            let want = shown(t);
+            pictures
+                .iter()
+                .find(|(p, _)| *p == want)
+                .map(|(_, f)| f.clone())
+        };
+        // Gemini's texts, as analysis.json has them.
+        let mut a = analysis();
+        let mut t28 = text("t28", 6.9, 10.8, [40, 713, 920, 96]);
+        let mut t29 = text("t29", 10.8, 14.8, [110, 714, 780, 95]);
+        let mut t30 = text("t30", 14.8, 18.8, [238, 754, 524, 93]);
+        let mut t33 = text("t33", 18.8, 22.633333, [132, 845, 736, 97]);
+        for t in [&mut t28, &mut t29, &mut t30] {
+            t.bg_color = "#166c0e".into();
+        }
+        t33.bg_color = "#9d7372".into();
+        a.texts = vec![t28, t29, t30, t33];
+        let s = Script {
+            voice: Vec::new(),
+            texts: ["t28", "t29", "t30", "t33"]
+                .into_iter()
+                .map(|id| crate::script::TextLine {
+                    id: id.into(),
+                    text: format!("words of {id}"),
+                })
+                .collect(),
+        };
+        let info = SourceInfo {
+            width: 720,
+            height: 1280,
+            rate_num: 30,
+            rate_den: 1,
+            duration,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut review = Vec::new();
+        let got = covers_for(&a, &s, &info, &mut frames, &cancel, &mut review).unwrap();
+        assert_eq!(got.len(), 4, "{got:#?}");
+        let spans: Vec<(f64, f64)> = got.iter().map(|c| (c.start, c.end)).collect();
+        // One caption at a time: each ends by the next one's start.
+        for pair in got.windows(2) {
+            assert!(
+                pair[0].end <= pair[1].start + 1e-9,
+                "two captions at once: {spans:?}"
+            );
+        }
+        assert!((got[1].end - 14.8).abs() < 0.31, "{spans:?}");
+        assert!((got[2].start - 14.8).abs() < 0.31, "{spans:?}");
+        assert!((got[3].start - 18.8).abs() < 0.31, "{spans:?}");
+        // Every cover is the plate's colour and hides the plate it is on.
+        let covers_plate = |b: [u16; 4], p: [u16; 4]| {
+            let [x, y, w, h] = b.map(i32::from);
+            let [px, py, pw, ph] = p.map(i32::from);
+            x <= px + 5 && y <= py + 5 && x + w >= px + pw - 5 && y + h >= py + ph - 5
+        };
+        for (cover, plate) in got.iter().zip([early, one_line, two_lines, one_line]) {
+            assert_eq!(cover.bg, "#166c0e", "{cover:?}");
+            assert!(
+                covers_plate(cover.box_permille, plate),
+                "{:?} does not hide {plate:?}",
+                cover.box_permille
+            );
+        }
     }
 }

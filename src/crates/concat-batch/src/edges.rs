@@ -8,7 +8,8 @@
 //! the words is the tell: where its background colour fills the box's
 //! border band, the caption is up. [`refine`] walks the frames around
 //! Gemini's times and puts the edges on the frames where the box appears
-//! and goes, with a little margin.
+//! and goes, with a little margin, never inside Gemini's own span.
+//! [`locate_box`] finds the plate itself, which Gemini's box often misses.
 //!
 //! Nothing here decodes video: the frames come from the caller's closure,
 //! so every function is pure and testable with synthetic frames.
@@ -73,6 +74,17 @@ fn band(frame: &Frame, box_permille: [u16; 4]) -> Vec<[u8; 3]> {
     pixels
 }
 
+/// Whether `a` and `b` are one colour to the eye: within ΔE ≈ 12
+/// (Euclidean RGB under 30).
+pub fn same_colour(a: [u8; 3], b: [u8; 3]) -> bool {
+    let distance: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(&a, b)| (f64::from(a) - f64::from(b)).powi(2))
+        .sum();
+    distance.sqrt() < NEAR
+}
+
 /// Whether the box `box_permille` (`[x, y, w, h]`, 0..=1000 of the frame,
 /// origin top-left) is on screen in `frame`: at least 60 % of its border
 /// band is within ΔE ≈ 12 (Euclidean RGB under 30) of `bg`.
@@ -83,14 +95,7 @@ pub fn box_present(frame: &Frame, box_permille: [u16; 4], bg: [u8; 3]) -> bool {
     }
     let near = pixels
         .iter()
-        .filter(|pixel| {
-            let distance: f64 = pixel
-                .iter()
-                .zip(bg)
-                .map(|(&a, b)| (f64::from(a) - f64::from(b)).powi(2))
-                .sum();
-            distance.sqrt() < NEAR
-        })
+        .filter(|&&pixel| same_colour(pixel, bg))
         .count();
     near as f64 >= PRESENT_SHARE * pixels.len() as f64
 }
@@ -110,6 +115,11 @@ pub fn box_present(frame: &Frame, box_permille: [u16; 4], bg: [u8; 3]) -> bool {
 /// video's end) counts as one without the box. When no frame of the seed
 /// has the box, the answer is the seed widened by half a second either
 /// side, inside the limits.
+///
+/// The answer never shrinks the seed: it holds at least
+/// `seed_start..=seed_end`, inside the limits. A small logo the band test
+/// sees for a moment, or a plate that grows in before its border matches,
+/// keeps Gemini's span rather than flashing the old words.
 #[allow(clippy::too_many_arguments)]
 pub fn refine(
     frames: &mut dyn FnMut(f64) -> Option<Frame>,
@@ -159,9 +169,124 @@ pub fn refine(
         last += 1;
     }
     inside((
-        (first as f64 - LEAD_FRAMES) / fps,
-        (last as f64 + TAIL_FRAMES) / fps,
+        ((first as f64 - LEAD_FRAMES) / fps).min(seed_start),
+        ((last as f64 + TAIL_FRAMES) / fps).max(seed_end),
     ))
+}
+
+/// How far around Gemini's box [`locate_box`] looks for the plate: this
+/// share of the box's width left and right of it.
+const SEARCH_X: f64 = 0.5;
+/// ... and this share of its height above and below it.
+const SEARCH_Y: f64 = 2.0;
+/// The least share of the plate's bounding box its colour fills (the rest
+/// is the words on it and its rounded corners).
+const PLATE_FILL: f64 = 0.4;
+/// The plate's size against Gemini's box: at least this share of it ...
+const PLATE_MIN: f64 = 0.25;
+/// ... and at most this many times it.
+const PLATE_MAX: f64 = 3.0;
+
+/// The plate behind a caption as the frame shows it, `[x, y, w, h]` in
+/// per-mille like `box_permille`: Gemini's boxes are often smaller than
+/// the plate or beside it, and a cover on Gemini's box leaves the plate's
+/// edges, or covers the picture next to it.
+///
+/// The plate is the patch of `bg` holding the pixel of that colour
+/// nearest the box's centre, looked for within half the box's width
+/// either side of it and twice its height above and below. It is no plate
+/// (`None`) when the patch runs into a side of that search area that is
+/// not the frame's edge (the colour is the scene's, not a plate's), fills
+/// under 40 % of its bounding box, or is under a quarter or over three
+/// times the size of Gemini's box.
+pub fn locate_box(frame: &Frame, box_permille: [u16; 4], bg: [u8; 3]) -> Option<[u16; 4]> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    if w == 0 || h == 0 || frame.rgb.len() < w * h * 3 {
+        return None;
+    }
+    let [x, y, bw, bh] = box_permille.map(f64::from);
+    if bw <= 0.0 || bh <= 0.0 {
+        return None;
+    }
+    let pixel = |permille: f64, size: usize| {
+        ((permille.clamp(0.0, 1000.0) / 1000.0 * size as f64).round() as usize).min(size)
+    };
+    let (x0, x1) = (
+        pixel(x - SEARCH_X * bw, w),
+        pixel(x + bw + SEARCH_X * bw, w),
+    );
+    let (y0, y1) = (
+        pixel(y - SEARCH_Y * bh, h),
+        pixel(y + bh + SEARCH_Y * bh, h),
+    );
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let near = |col: usize, row: usize| {
+        let at = (row * w + col) * 3;
+        same_colour([frame.rgb[at], frame.rgb[at + 1], frame.rgb[at + 2]], bg)
+    };
+    let (cx, cy) = (
+        (x + bw / 2.0) / 1000.0 * w as f64,
+        (y + bh / 2.0) / 1000.0 * h as f64,
+    );
+    let mut seed = None;
+    let mut best = f64::MAX;
+    for row in y0..y1 {
+        for col in x0..x1 {
+            let d = (col as f64 + 0.5 - cx).powi(2) + (row as f64 + 0.5 - cy).powi(2);
+            if d < best && near(col, row) {
+                best = d;
+                seed = Some((col, row));
+            }
+        }
+    }
+    let seed = seed?;
+    // The patch: four-connected pixels of the colour, inside the area.
+    let rw = x1 - x0;
+    let mut seen = vec![false; rw * (y1 - y0)];
+    let mut stack = vec![seed];
+    seen[(seed.1 - y0) * rw + seed.0 - x0] = true;
+    let (mut count, mut left, mut right, mut top, mut bottom) =
+        (0usize, seed.0, seed.0, seed.1, seed.1);
+    while let Some((col, row)) = stack.pop() {
+        count += 1;
+        left = left.min(col);
+        right = right.max(col);
+        top = top.min(row);
+        bottom = bottom.max(row);
+        let steps = [
+            (col > x0).then(|| (col - 1, row)),
+            (col + 1 < x1).then(|| (col + 1, row)),
+            (row > y0).then(|| (col, row - 1)),
+            (row + 1 < y1).then(|| (col, row + 1)),
+        ];
+        for (c, r) in steps.into_iter().flatten() {
+            let i = (r - y0) * rw + c - x0;
+            if !seen[i] && near(c, r) {
+                seen[i] = true;
+                stack.push((c, r));
+            }
+        }
+    }
+    let runs_off = (left == x0 && x0 > 0)
+        || (right + 1 == x1 && x1 < w)
+        || (top == y0 && y0 > 0)
+        || (bottom + 1 == y1 && y1 < h);
+    let bounding = (right - left + 1) * (bottom - top + 1);
+    if runs_off || (count as f64) < PLATE_FILL * bounding as f64 {
+        return None;
+    }
+    let permille = |px: usize, size: usize| (px * 1000).div_ceil(size).min(1000) as u16;
+    let floor = |px: usize, size: usize| (px * 1000 / size).min(1000) as u16;
+    let (px0, py0) = (floor(left, w), floor(top, h));
+    let (px1, py1) = (permille(right + 1, w), permille(bottom + 1, h));
+    let found = [px0, py0, px1 - px0, py1 - py0];
+    let size = f64::from(found[2]) * f64::from(found[3]);
+    let given = bw * bh;
+    (PLATE_MIN * given..=PLATE_MAX * given)
+        .contains(&size)
+        .then_some(found)
 }
 
 /// The median colour of the box's border band, channel by channel: the
@@ -324,6 +449,43 @@ mod tests {
         let (start, end) = refine(&mut frames, 30.0, 3.5, 5.0, at, GREEN, 0.0, 10.0);
         assert!((start - 28.0 / 30.0).abs() < 1e-9, "{start}");
         assert!((end - 153.0 / 30.0).abs() < 1e-9, "{end}");
+    }
+
+    #[test]
+    fn refine_never_shrinks_the_seed() {
+        // A small logo the band test sees for a moment only (f032's 快手):
+        // the cover keeps at least Gemini's span.
+        let at = [100, 700, 800, 100];
+        let mut frames = sequence((40, 50), 300);
+        let (start, end) = refine(&mut frames, 30.0, 1.0, 2.0, at, GREEN, 0.0, 10.0);
+        assert_eq!((start, end), (1.0, 2.0));
+        // Inside the neighbours' limits still.
+        let (start, end) = refine(&mut frames, 30.0, 1.0, 2.0, at, GREEN, 1.2, 1.9);
+        assert_eq!((start, end), (1.2, 1.9));
+    }
+
+    #[test]
+    fn locate_box_finds_the_plate_beside_geminis_box() {
+        let pink = [0x9d, 0x73, 0x72];
+        let plate = [60, 690, 880, 130];
+        let mut frame = frame_with(240, 426, pink, Some((plate, GREEN)));
+        // White words across the plate's middle.
+        for row in 300..320 {
+            for col in 40..200 {
+                let i = (row * 240 + col) * 3;
+                frame.rgb[i..i + 3].copy_from_slice(&[255, 255, 255]);
+            }
+        }
+        // Gemini's box below the plate, half on the pink.
+        let found = locate_box(&frame, [132, 845, 736, 97], GREEN).expect("a plate");
+        let [x, y, w, h] = found.map(i32::from);
+        for (got, want) in [(x, 60), (y, 690), (x + w, 940), (y + h, 820)] {
+            assert!((got - want).abs() <= 5, "{found:?}");
+        }
+        // The scene's colour is no plate: its patch runs off the search.
+        assert_eq!(locate_box(&frame, [132, 845, 736, 97], pink), None);
+        // Nothing of the colour, nothing found.
+        assert_eq!(locate_box(&frame, plate, [0, 0, 255]), None);
     }
 
     #[test]
