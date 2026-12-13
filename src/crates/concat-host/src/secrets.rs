@@ -20,13 +20,33 @@ pub fn protect(plain: &str) -> String {
     format!("{PLAIN}{plain}")
 }
 
+/// Overwrites `bytes` with zeros so decrypted key material does not linger in
+/// freed buffers.
+fn zero(bytes: &mut [u8]) {
+    for b in bytes {
+        // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The key `stored` holds, or `None` when it was sealed for another user or
 /// machine, or is damaged.
 pub fn unprotect(stored: &str) -> Option<String> {
     if let Some(text) = stored.strip_prefix(DPAPI) {
         let sealed = decode(text)?;
         #[cfg(windows)]
-        return String::from_utf8(sys::open(&sealed)?).ok();
+        {
+            let plain = sys::open(&sealed)?;
+            return match String::from_utf8(plain) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    let mut bytes = e.into_bytes();
+                    zero(&mut bytes);
+                    None
+                }
+            };
+        }
         #[cfg(not(windows))]
         {
             let _ = sealed;
@@ -100,7 +120,9 @@ mod sys {
             if call(&input, &mut output) == 0 || output.pbData.is_null() {
                 return None;
             }
-            let copy = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            let slice = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+            let copy = slice.to_vec();
+            super::zero(slice);
             LocalFree(output.pbData.cast());
             Some(copy)
         }
@@ -169,5 +191,12 @@ mod tests {
         }
         assert_eq!(encode(b"Man"), "TWFu");
         assert_eq!(encode(b"Ma"), "TWE=");
+    }
+
+    #[test]
+    fn zero_overwrites_every_byte() {
+        let mut buf = b"secret-api-key".to_vec();
+        zero(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
     }
 }

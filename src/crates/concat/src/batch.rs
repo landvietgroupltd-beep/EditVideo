@@ -622,12 +622,13 @@ impl Supervisor {
             let id = id.to_owned();
             std::thread::spawn(move || {
                 // Bytes, not `lines()`: a line that is not UTF-8 must not end
-                // the reading, or the pipe fills and the worker hangs.
+                // the reading, or the pipe fills and the worker hangs. Cap
+                // each line so a runaway write cannot grow memory unbounded.
                 let mut reader = std::io::BufReader::new(stdout);
                 let mut raw = Vec::new();
                 loop {
                     raw.clear();
-                    match reader.read_until(b'\n', &mut raw) {
+                    match read_line_bounded(&mut reader, &mut raw, MAX_PROGRESS_LINE) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {}
                     }
@@ -719,6 +720,7 @@ fn end_worker(worker: Worker) {
         .spawn(move || {
             kill_tree(&mut child);
             let _ = std::fs::remove_file(&pid_file);
+            clean_agy_workspace(&pid_file);
         });
     if let Err(e) = spawned {
         log::warn!("batch: could not start the kill thread: {e}");
@@ -737,8 +739,69 @@ fn kill_stale_worker(pid_file: &Path) {
     if let Some(pid) = stale_worker(&text, std::process::id(), &concat_host::jobs::process_start) {
         log::warn!("batch: ending worker {pid} left by an earlier run");
         kill_pid(pid);
+        clean_agy_workspace(pid_file);
     }
     let _ = std::fs::remove_file(pid_file);
+}
+
+/// The longest worker stdout line kept in memory; anything past this up to
+/// the next newline is drained so the pipe never blocks.
+const MAX_PROGRESS_LINE: usize = 64 * 1024;
+
+/// Reads up to a newline into `buf`, keeping at most `limit` bytes and
+/// draining any overflow up to the newline. Returns total bytes consumed.
+fn read_line_bounded(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(available.len(), |pos| pos + 1);
+        let keep = limit.saturating_sub(buf.len()).min(take);
+        if keep > 0 {
+            buf.extend_from_slice(&available[..keep]);
+        }
+        reader.consume(take);
+        total += take;
+        if newline.is_some() {
+            return Ok(total);
+        }
+    }
+}
+
+/// Removes the `agy` scratch workspace beside `pid_file` after a forced kill
+/// skipped the worker's own `finish()` cleanup.
+fn clean_agy_workspace(pid_file: &Path) {
+    let Some(agy) = pid_file.parent().map(|dir| dir.join("agy")) else {
+        return;
+    };
+    if !agy.exists() {
+        return;
+    }
+    clear_readonly(&agy);
+    let _ = std::fs::remove_dir_all(&agy);
+}
+
+fn clear_readonly(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            clear_readonly(&entry.path());
+        }
+    }
 }
 
 /// The process id `record` (`<pid> <start>`, as `spawn` writes it) names, if
@@ -1385,5 +1448,34 @@ mod tests {
         finish(&mut tab, Some(0));
         assert_eq!(tab.state, JobState::NeedsReview(vec!["x".into()]));
         assert_eq!(tab.caption.as_deref(), Some("Buy now"));
+    }
+
+    #[test]
+    fn read_line_bounded_caps_memory_and_keeps_next_line() {
+        let input = b"aaaaaaaaaa\nshort\n";
+        let mut reader = std::io::BufReader::new(&input[..]);
+        let mut buf = Vec::new();
+        assert_eq!(read_line_bounded(&mut reader, &mut buf, 4).unwrap(), 11);
+        assert_eq!(buf, b"aaaa");
+        buf.clear();
+        assert_eq!(read_line_bounded(&mut reader, &mut buf, 4).unwrap(), 6);
+        assert_eq!(buf, b"shor");
+        buf.clear();
+        assert_eq!(read_line_bounded(&mut reader, &mut buf, 4).unwrap(), 0);
+    }
+
+    #[test]
+    fn clean_agy_workspace_removes_readonly_files() {
+        let scratch = Scratch::new("agy-clean");
+        let batch = scratch.0.join("batch");
+        let agy = batch.join("agy");
+        std::fs::create_dir_all(&agy).unwrap();
+        let file = agy.join("source.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).unwrap();
+        clean_agy_workspace(&batch.join(PID_FILE));
+        assert!(!agy.exists());
     }
 }

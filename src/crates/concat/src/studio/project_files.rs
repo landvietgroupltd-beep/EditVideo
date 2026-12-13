@@ -50,6 +50,7 @@ impl Studio {
         self.gesture = Gesture::None;
         self.picking = None;
         self.host.cutouts.cancel();
+        self.host.brushes.cancel();
         self.host.stabilizers.cancel();
         self.host.enhancers.cancel();
         self.cutout_jobs.clear();
@@ -515,6 +516,7 @@ impl Studio {
     /// the save has landed, and what quitting without saving does instead.
     pub(super) fn release_project(&mut self) {
         self.host.cutouts.cancel();
+        self.host.brushes.cancel();
         self.host.stabilizers.cancel();
         self.host.enhancers.cancel();
         // The reverse slot is shared with the API's servers: only a reverse

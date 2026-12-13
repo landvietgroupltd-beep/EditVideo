@@ -52,3 +52,23 @@ Ran 3 copied reference jobs in a row (`ram-1` = `f032`, `ram-2` = `29e9`, `ram-3
 | `PAO.exe` (PID 26000) | Job 3 Isolate child (Demucs) | **826.6 MB** | 1453.0 MB | 68.3–73.4 s |
 
 - Every process stayed well under 2 GB (max worker WS 391.9 MB, max Demucs child WS 889.1 MB, GUI flat at 428.7 MB across all 3 jobs with no growth). No RAM fix needed.
+
+## Task 4 — small known issues
+
+**Fixed (with tests):**
+- **Proxy re-entry race** (`concat-host/src/proxy.rs`): `writing()` now maps `target -> generation`, `InFlight::drop` clears `writing`/`preparing` only if its generation is still current, and temp files are named `part-<gen>.mp4` so a new proxy write after `cancel_all()` cannot collide with a cancelling worker. Test: `old_inflight_drop_does_not_clear_newer_generation`.
+- **`clear_pending` does not notify** (`concat-media/src/prefetch.rs`): `Prefetcher::clear_pending` now calls `self.lane.done.notify_all()` after dropping the queue lock so `drain()` never hangs when `running == 0`. Test: `clear_pending_notifies_waiters_in_drain`.
+- **Teardown keeps the brushes job** (`concat/src/studio/project_files.rs`): added `self.host.brushes.cancel()` to `teardown_editor_runtime` and `release_project`.
+- **`text_of` hardcodes `Caption`** (`concat-batch/src/pipeline.rs`): `text_of` now passes `c.kind` instead of `TextKind::Caption`. Test: `text_of_preserves_cover_kind`.
+- **stdin-EOF cancel writes no `result.json`** (`concat/src/batch_worker.rs`): `watch_parent` now writes `JobState::Cancelled` to `result.json` before forced exit if the pipeline does not stop within the grace period.
+- **`read_until` has no line-length limit** (`concat/src/batch.rs`): replaced unbounded `read_until` on worker stdout with `read_line_bounded` (64 KiB cap, draining any excess up to `\n`). Test: `read_line_bounded_caps_memory_and_keeps_next_line`.
+- **Supervisor `taskkill` leaves `agy` workspace behind** (`concat/src/batch.rs`): `end_worker` and `kill_stale_worker` now clear read-only flags and remove `<project>/batch/agy` after killing the worker tree. Test: `clean_agy_workspace_removes_readonly_files`.
+- **Decrypted key buffers not zeroed** (`concat-host/src/secrets.rs`): added manual volatile `zero(&mut [u8])` (no new dependency; `zeroize` is not in `concat-host/Cargo.toml`) and call it on the DPAPI output buffer before `LocalFree` and on invalid-UTF-8 decrypted bytes in `unprotect`. Test: `zero_overwrites_every_byte`.
+
+**Not changed (and why):**
+- **`next_project_epoch` also bumps the editor epoch:** intentional — closing or switching projects must also cancel editor-owned jobs (proxies, filmstrips, waveforms, titles) from the old project.
+- **Short caption inside a long one in the same slot ends the long cover early:** splitting one `CoverEntry` into two disjoint spans around an inner caption is a structural change to `covers_for`/script mapping, not a quick safe minor fix; left for a dedicated pass.
+- **`NoRoom` text at `FONT_MIN` may overflow:** intentional trade-off — shrinking below `FONT_MIN` makes phone text unreadable, so `cover_fit` stops at `FONT_MIN` and emits the `NoRoom` review note for manual review.
+- **Moving-mark growth checks only the base box:** checking every keyframe position's grown box against concurrent covers requires changing the `cover_fit::fit` API; moving watermarks are rare and short, so deferred.
+- **`ProjectLock` sleeps 50 ms on the GUI timer:** `ProjectLock::acquire` returns immediately without sleeping on `LockError::Held` (`WouldBlock`); the 50 ms retry only happens on transient Windows `PermissionDenied` during lock-file deletion, which is too rare to justify moving lock acquisition off-thread.
+- **`SHELL_TIMEOUT` dead code in `concat-assistant/src/locate.rs` on Windows:** already fixed with `#[cfg(unix)]` on `locate.rs:53-54` (confirmed clippy `-D warnings` clean on Windows).

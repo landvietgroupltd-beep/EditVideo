@@ -137,28 +137,30 @@ pub fn ensure(
         return true;
     }
     let writing = writing();
+    let generation = PROXY_GENERATION.load(Ordering::Acquire);
     {
         let mut writing = writing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !writing.insert(target.clone()) {
+        if writing.get(&target) == Some(&generation) {
             return true;
         }
+        writing.insert(target.clone(), generation);
     }
     let source = media.to_owned();
     let size = size_for(width, height);
-    let generation = PROXY_GENERATION.load(Ordering::Acquire);
     set_progress(&source, Some(0.0));
     let guard = InFlight {
         source: source.clone(),
         target: target.clone(),
+        generation,
     };
     crate::scheduler().submit(Priority::Proxy, move || {
         let _guard = guard;
         if PROXY_GENERATION.load(Ordering::Acquire) != generation {
             return;
         }
-        let written = write_checked(&source, &target, size, range, || {
+        let written = write_checked(&source, &target, size, range, generation, || {
             PROXY_GENERATION.load(Ordering::Acquire) != generation
         });
         match written {
@@ -191,23 +193,26 @@ pub fn cancel_all() {
 struct InFlight {
     source: String,
     target: PathBuf,
+    generation: u64,
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        set_progress(&self.source, None);
-        writing()
+        let mut writing = writing()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.target);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if writing.get(&self.target) == Some(&self.generation) {
+            writing.remove(&self.target);
+            set_progress(&self.source, None);
+        }
     }
 }
 
-/// The proxies being written now, by target, so one is never queued
-/// twice and a sweep leaves it for its writer to finish.
-fn writing() -> &'static Mutex<HashSet<PathBuf>> {
-    static WRITING: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    WRITING.get_or_init(|| Mutex::new(HashSet::new()))
+/// The proxies being written now, by target and generation, so one is never
+/// queued twice in the same generation and a sweep leaves it for its writer.
+fn writing() -> &'static Mutex<std::collections::HashMap<PathBuf, u64>> {
+    static WRITING: OnceLock<Mutex<std::collections::HashMap<PathBuf, u64>>> = OnceLock::new();
+    WRITING.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 /// How far each file's proxy is, 0 to 1, by the file's path: queued at 0,
@@ -269,7 +274,7 @@ pub fn sweep(project: &Path, keep: &HashSet<PathBuf>) -> usize {
         let path = entry.path();
         if path.extension().is_some_and(|extension| extension == "mp4")
             && !keep.contains(&path)
-            && !writing.contains(&path)
+            && !writing.contains_key(&path)
             && std::fs::remove_file(&path).is_ok()
         {
             removed += 1;
@@ -293,7 +298,7 @@ pub fn write(
     (width, height): (u32, u32),
     range: Option<ColorRange>,
 ) -> Result<(), String> {
-    write_checked(source, target, (width, height), range, || false)
+    write_checked(source, target, (width, height), range, 0, || false)
 }
 
 fn write_checked(
@@ -301,6 +306,7 @@ fn write_checked(
     target: &Path,
     (width, height): (u32, u32),
     range: Option<ColorRange>,
+    generation: u64,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), String> {
     if cancelled() {
@@ -319,7 +325,7 @@ fn write_checked(
     }
     // Written beside the target under a name the muxer still knows the
     // format of, and moved into place only when whole.
-    let partial = target.with_extension("part.mp4");
+    let partial = target.with_extension(format!("part-{generation}.mp4"));
     let options = DecodeOptions::default()
         .scaled_to(width, height)
         .in_software()
@@ -650,7 +656,7 @@ mod tests {
         writing()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(busy.clone());
+            .insert(busy.clone(), 0);
         let keep: HashSet<PathBuf> = [kept.clone()].into_iter().collect();
         assert_eq!(sweep(&scratch, &keep), 1);
         assert!(kept.is_file() && busy.is_file() && partial.is_file());
@@ -660,5 +666,39 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&busy);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn old_inflight_drop_does_not_clear_newer_generation() {
+        let target = PathBuf::from("reentry-test-proxy.mp4");
+        let source = "reentry-test-source.mp4".to_owned();
+        {
+            let mut w = writing()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            w.insert(target.clone(), 1);
+        }
+        let old = InFlight {
+            source: source.clone(),
+            target: target.clone(),
+            generation: 1,
+        };
+        {
+            let mut w = writing()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            w.insert(target.clone(), 2);
+        }
+        set_progress(&source, Some(0.25));
+        drop(old);
+        {
+            let mut w = writing()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(w.get(&target), Some(&2));
+            w.remove(&target);
+        }
+        assert_eq!(progress(&source), Some(0.25));
+        set_progress(&source, None);
     }
 }

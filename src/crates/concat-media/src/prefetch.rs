@@ -389,6 +389,8 @@ impl Prefetcher {
             lane.clear();
         }
         lock(&self.shared.queued).clear();
+        drop(queue);
+        self.lane.done.notify_all();
     }
 
     /// Blocks until every queued job has run. For tests and for a caller
@@ -846,5 +848,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clear_pending_notifies_waiters_in_drain() {
+        let pool = Arc::new(ReaderPool::new(1024 * 1024, 1));
+        let prefetcher = Arc::new(Prefetcher::new(Arc::clone(&pool), 0));
+        {
+            let mut q = lock(&prefetcher.lane.queue);
+            q.lanes[0].push_back(Box::new(|| {}));
+        }
+        let p2 = Arc::clone(&prefetcher);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            p2.clear_pending();
+        });
+        prefetcher.drain();
+        handle.join().expect("thread finished");
     }
 }

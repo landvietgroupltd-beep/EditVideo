@@ -2398,7 +2398,7 @@ fn colours_near<'a>(t: &ScreenText, others: impl Iterator<Item = &'a ScreenText>
         .collect()
 }
 
-/// A placed cover as a caption, for the slot rules.
+/// A placed cover as a screen text, for the slot rules.
 fn text_of((i, c): (usize, &CoverEntry)) -> ScreenText {
     ScreenText {
         id: format!("cover-{i}"),
@@ -2408,7 +2408,7 @@ fn text_of((i, c): (usize, &CoverEntry)) -> ScreenText {
         bg_color: c.bg.clone(),
         text_color: c.fg.clone(),
         text_original: c.text_original.clone(),
-        kind: TextKind::Caption,
+        kind: c.kind,
         keep: false,
     }
 }
@@ -4090,5 +4090,20 @@ mod tests {
         assert_eq!(take_start(&long, &slots, 12.0), None);
         assert_eq!(sentence("Order now"), "Order now.");
         assert_eq!(sentence(" Libre ang delivery! "), "Libre ang delivery!");
+    }
+
+    #[test]
+    fn text_of_preserves_cover_kind() {
+        let cover = CoverEntry {
+            start: 0.0,
+            end: 2.0,
+            box_permille: [10, 10, 100, 50],
+            bg: "#000000".into(),
+            fg: "#ffffff".into(),
+            text: String::new(),
+            text_original: "Kwai".into(),
+            kind: TextKind::Graphic,
+        };
+        assert_eq!(text_of((0, &cover)).kind, TextKind::Graphic);
     }
 }

@@ -57,10 +57,11 @@ pub fn run(job: &Path) -> Result<i32, String> {
 
     let dirs = concat_host::AppDirs::locate()?;
     crate::load_speech_keys(&dirs);
+    let result_path = spec.project_dir.join("batch").join(RESULT_FILE);
     let state = match environment(&spec, &dirs) {
         Ok(mut env) => {
             if std::env::var_os(PARENT_PIPE_VARIABLE).is_some() {
-                watch_parent(Arc::clone(&env.cancel));
+                watch_parent(Arc::clone(&env.cancel), result_path.clone());
             }
             let stdout = std::io::stdout();
             pipeline::run(&spec, &mut env, &mut |progress| {
@@ -73,7 +74,7 @@ pub fn run(job: &Path) -> Result<i32, String> {
     };
     log::info!("batch: job {} ends: {}", spec.id, outcome(&state));
     if let Ok(text) = serde_json::to_string(&state) {
-        let _ = std::fs::write(spec.project_dir.join("batch").join(RESULT_FILE), text);
+        let _ = std::fs::write(&result_path, text);
     }
     Ok(exit_code(&state))
 }
@@ -82,7 +83,7 @@ pub fn run(job: &Path) -> Result<i32, String> {
 /// holds the other end of the pipe open for as long as it lives. The
 /// pipeline then stops between its steps (and kills yt-dlp and the like);
 /// should it not stop in time, the process exits anyway.
-fn watch_parent(cancel: Arc<AtomicBool>) {
+fn watch_parent(cancel: Arc<AtomicBool>, result_path: PathBuf) {
     let spawned = std::thread::Builder::new()
         .name("batch-parent".into())
         .spawn(move || {
@@ -90,6 +91,9 @@ fn watch_parent(cancel: Arc<AtomicBool>) {
             log::warn!("batch: the window is gone; cancelling the job");
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             std::thread::sleep(PARENT_GONE_GRACE);
+            if let Ok(text) = serde_json::to_string(&JobState::Cancelled) {
+                let _ = std::fs::write(&result_path, text);
+            }
             std::process::exit(EXIT_FAILED);
         });
     if let Err(e) = spawned {
