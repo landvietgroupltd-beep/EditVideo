@@ -91,6 +91,12 @@ export struct BatchSettingsData {
     folder: string,
     /// 1 to 6
     concurrency: int,
+    /// selectable voice presets for new batch jobs
+    voices: [string],
+    /// chosen voice preset index
+    voice: int,
+    /// whether the chosen voice preset's sample is currently playing
+    voice-previewing: bool,
     /// each job re-checks its covers with the AI: a draft export and one
     /// more answer; off by default
     verify: bool,
@@ -767,6 +773,8 @@ export component SettingsDialog inherits Sheet {
     callback batch-clear-cookies();
     callback batch-choose-folder();
     callback batch-concurrency-changed(index: int);
+    callback batch-voice-changed(index: int);
+    callback batch-voice-preview();
     callback batch-verify-changed(on: bool);
     callback batch-single-take-changed(on: bool);
     callback batch-ad-safe-changed(on: bool);
@@ -1662,6 +1670,30 @@ export component SettingsDialog inherits Sheet {
                     choice: root.data.batch.concurrency - 1;
                     open: false;
                     chose(index) => { root.batch-concurrency-changed(index); }
+                }
+
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("batch.settings.voice");
+                    hint: I18n.t("batch.settings.voiceHint");
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Select {
+                            horizontal-stretch: 1;
+                            options: root.data.batch.voices;
+                            current: root.data.batch.voice;
+                            enabled: root.data.batch.voices.length > 0;
+                            changed(index) => { root.batch-voice-changed(index); }
+                        }
+
+                        Button {
+                            label: root.data.batch.voice-previewing ? I18n.t("batch.stopPreview") : I18n.t("batch.preview");
+                            enabled: root.data.batch.voices.length > 0;
+                            clicked => { root.batch-voice-preview(); }
+                        }
+                    }
                 }
 
                 // Off by default: a draft export and one more answer from

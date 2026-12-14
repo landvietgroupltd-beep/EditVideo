@@ -455,6 +455,8 @@ export component App inherits Window {
     callback settings-batch-clear-cookies();
     callback settings-batch-choose-folder();
     callback settings-batch-concurrency-changed(index: int);
+    callback settings-batch-voice-changed(index: int);
+    callback settings-batch-voice-preview();
     callback settings-batch-verify-changed(on: bool);
     callback settings-batch-single-take-changed(on: bool);
     callback settings-batch-ad-safe-changed(on: bool);
@@ -846,10 +848,12 @@ export component App inherits Window {
                 vertical-stretch: 1;
                 data: root.batch-panel;
                 languages: root.batch-languages;
+                voices: root.batch-voices;
                 cancel(id) => { root.batch-cancel(id); }
                 start(id) => { root.batch-start(id); }
                 language-changed(id, index) => { root.batch-tab-language(id, index); }
                 gender-changed(id, index) => { root.batch-tab-gender(id, index); }
+                voice-preview(id) => { root.batch-tab-voice-preview(id); }
                 source-pasted(id, text) => { root.batch-source-pasted(id, text); }
                 use-source(id) => { root.batch-use-source(id); }
                 source-cleared(id) => { root.batch-source-cleared(id); }
@@ -1146,6 +1150,8 @@ export component App inherits Window {
         batch-clear-cookies => { root.settings-batch-clear-cookies(); }
         batch-choose-folder => { root.settings-batch-choose-folder(); }
         batch-concurrency-changed(index) => { root.settings-batch-concurrency-changed(index); }
+        batch-voice-changed(index) => { root.settings-batch-voice-changed(index); }
+        batch-voice-preview => { root.settings-batch-voice-preview(); }
         batch-verify-changed(on) => { root.settings-batch-verify-changed(on); }
         batch-single-take-changed(on) => { root.settings-batch-single-take-changed(on); }
         batch-ad-safe-changed(on) => { root.settings-batch-ad-safe-changed(on); }
@@ -1246,6 +1252,7 @@ export component App inherits Window {
     // the one chosen. See batch/ and panes/batch.rs.
     in property <[BatchTabData]> batch-tabs;
     in property <[string]> batch-languages;
+    in property <[string]> batch-voices;
     in property <[string]> batch-files;
     in property <[string]> batch-review;
     in property <[BatchTabData]> batch-closed;
@@ -1258,6 +1265,7 @@ export component App inherits Window {
     callback batch-remove-file(index: int);
     callback batch-language-changed(index: int);
     callback batch-gender-changed(index: int);
+    callback batch-voice-preview();
     callback batch-add(start: bool);
     callback batch-select(id: string);
     callback batch-close(id: string);
@@ -1265,6 +1273,7 @@ export component App inherits Window {
     callback batch-start(id: string);
     callback batch-tab-language(id: string, index: int);
     callback batch-tab-gender(id: string, index: int);
+    callback batch-tab-voice-preview(id: string);
     callback batch-source-pasted(id: string, text: string);
     callback batch-use-source(id: string);
     callback batch-source-cleared(id: string);
@@ -1283,6 +1292,7 @@ export component App inherits Window {
         height: root.height - root.sheets-top;
         data: root.batch-dialog;
         languages: root.batch-languages;
+        voices: root.batch-voices;
         files: root.batch-files;
         closed => { root.batch-dialog-closed(); }
         links-edited(text) => { root.batch-links-edited(text); }
@@ -1290,6 +1300,7 @@ export component App inherits Window {
         remove-file(index) => { root.batch-remove-file(index); }
         language-changed(index) => { root.batch-language-changed(index); }
         gender-changed(index) => { root.batch-gender-changed(index); }
+        voice-preview => { root.batch-voice-preview(); }
         add(start) => { root.batch-add(start); }
     }
 

@@ -6,7 +6,6 @@ import { Theme } from "../theme/theme.slint";
 import { Glyph, Icon } from "../icons.slint";
 import { Button, CopyChip, Progress } from "../primitives/modal.slint";
 import { Select } from "../primitives/select.slint";
-import { SegmentedControl } from "../primitives/segmented-control.slint";
 import { BatchLook } from "tab-bar.slint";
 
 /// The tab that is chosen, for the panel or the finished strip.
@@ -29,6 +28,7 @@ export struct BatchPanelData {
     message: string,
     language: int,
     gender: int,
+    voice-previewing: bool,
     /// language and voice can still change
     editable: bool,
     /// "Page source pasted (1.2 MB)", or empty
@@ -94,11 +94,14 @@ component StepRow inherits HorizontalLayout {
 component Options inherits HorizontalLayout {
     in property <[string]> languages;
     in property <int> language;
+    in property <[string]> voices;
     in property <int> gender;
+    in property <bool> voice-previewing;
     in property <bool> enabled;
 
     callback language-changed(index: int);
     callback gender-changed(index: int);
+    callback voice-preview();
 
     spacing: 10px;
 
@@ -110,12 +113,18 @@ component Options inherits HorizontalLayout {
         changed(index) => { root.language-changed(index); }
     }
 
-    SegmentedControl {
-        horizontal-stretch: 1;
-        options: [I18n.t("batch.male"), I18n.t("batch.female")];
+    Select {
+        horizontal-stretch: 2;
+        options: root.voices;
         current: root.gender;
-        enabled: root.enabled;
+        enabled: root.enabled && root.voices.length > 0;
         changed(index) => { root.gender-changed(index); }
+    }
+
+    Button {
+        label: root.voice-previewing ? I18n.t("batch.stopPreview") : I18n.t("batch.preview");
+        enabled: root.voices.length > 0;
+        clicked => { root.voice-preview(); }
     }
 }
 
@@ -124,11 +133,13 @@ component Options inherits HorizontalLayout {
 export component BatchTabPanel inherits Rectangle {
     in property <BatchPanelData> data;
     in property <[string]> languages;
+    in property <[string]> voices;
 
     callback cancel(id: string);
     callback start(id: string);
     callback language-changed(id: string, index: int);
     callback gender-changed(id: string, index: int);
+    callback voice-preview(id: string);
     callback source-pasted(id: string, text: string);
     callback use-source(id: string);
     /// The pasted page source thrown away.
@@ -236,10 +247,13 @@ export component BatchTabPanel inherits Rectangle {
                 if root.state == 0 || root.state == 1: Options {
                     languages: root.languages;
                     language: root.data.language;
+                    voices: root.voices;
                     gender: root.data.gender;
+                    voice-previewing: root.data.voice-previewing;
                     enabled: root.data.editable;
                     language-changed(index) => { root.language-changed(root.data.id, index); }
                     gender-changed(index) => { root.gender-changed(root.data.id, index); }
+                    voice-preview => { root.voice-preview(root.data.id); }
                 }
 
                 // The link needs the page's source: the fdown way.

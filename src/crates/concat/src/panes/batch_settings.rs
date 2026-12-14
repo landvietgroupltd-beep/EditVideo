@@ -77,6 +77,10 @@ pub enum BatchSettingsMsg {
     SingleTakeChanged(bool),
     /// Ad-safe mode (Facebook ad policy) switched on or off.
     AdSafeChanged(bool),
+    /// Default voice preset picked in Settings › Batch.
+    VoiceChanged(i32),
+    /// Play/stop the selected voice preset's sample.
+    PreviewVoice,
     UpdateDownloader,
     /// `yt-dlp -U`'s last line, or why it failed.
     DownloaderUpdated(Result<String, String>),
@@ -311,6 +315,22 @@ impl BatchSettings {
                 studio.prefs.batch_ad_safe = on;
                 Self::save(studio);
             }
+            BatchSettingsMsg::VoiceChanged(index) => {
+                studio.stop_voice_preview();
+                let presets = voice_presets(&studio.host.dirs.config);
+                if let Some(preset) = usize::try_from(index).ok().and_then(|i| presets.get(i)) {
+                    log::info!("settings: Batch default voice {}", preset.key);
+                    studio.prefs.batch_voice = Some(preset.key.clone());
+                    Self::save(studio);
+                }
+            }
+            BatchSettingsMsg::PreviewVoice => {
+                let presets = voice_presets(&studio.host.dirs.config);
+                let chosen = selected_voice_index(&presets, studio.prefs.batch_voice.as_deref());
+                if let Some(preset) = presets.get(chosen) {
+                    studio.preview_voice_sample(&preset.key, &preset.sample);
+                }
+            }
             BatchSettingsMsg::UpdateDownloader => {
                 if self.updating {
                     return;
@@ -460,6 +480,16 @@ impl BatchSettings {
                 list.into_iter().map(SharedString::from).collect::<Vec<_>>(),
             )))
         };
+        let presets = voice_presets(&studio.host.dirs.config);
+        let locale = crate::i18n::current();
+        let voice_labels: Vec<String> = presets
+            .iter()
+            .map(|p| p.display_name(&locale).to_owned())
+            .collect();
+        let voice_index = selected_voice_index(&presets, settings.voice.as_deref());
+        let voice_previewing = presets
+            .get(voice_index)
+            .is_some_and(|p| studio.previewing_voice() == Some(p.key.as_str()));
         BatchSettingsData {
             backend: backend as i32,
             agy_state,
@@ -484,6 +514,9 @@ impl BatchSettings {
                 .into(),
             folder: settings.root.display().to_string().into(),
             concurrency: settings.concurrency as i32,
+            voices: strings(voice_labels),
+            voice: voice_index as i32,
+            voice_previewing,
             verify: settings.verify,
             single_take: settings.voice_single_take,
             ad_safe: settings.ad_safe,
@@ -491,6 +524,26 @@ impl BatchSettings {
             updater_status: self.updater_line.as_str().into(),
         }
     }
+}
+
+/// The voice presets available for batch jobs (from the first language
+/// profile that defines any, falling back to bundled defaults).
+pub(crate) fn voice_presets(config_dir: &std::path::Path) -> Vec<concat_batch::lang::VoicePreset> {
+    concat_batch::lang::load(config_dir)
+        .unwrap_or_else(|_| concat_batch::lang::bundled_defaults())
+        .into_iter()
+        .find(|p| !p.voices.is_empty())
+        .map(|p| p.voices)
+        .unwrap_or_default()
+}
+
+/// The selected preset index in `presets` for `key`, defaulting to 0.
+pub(crate) fn selected_voice_index(
+    presets: &[concat_batch::lang::VoicePreset],
+    key: Option<&str>,
+) -> usize {
+    key.and_then(|k| presets.iter().position(|p| p.key == k))
+        .unwrap_or(0)
 }
 
 /// A list to choose from and the chosen one's place in it: what was

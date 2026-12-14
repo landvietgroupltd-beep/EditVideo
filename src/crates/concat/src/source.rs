@@ -204,6 +204,116 @@ impl Studio {
         self.request_preview();
     }
 
+    /// Plays (or stops, if already playing) a bundled batch voice sample
+    /// through the engine's audio playback, without needing an open project
+    /// and with no network requests.
+    pub fn preview_voice_sample(&mut self, key: &str, sample: &str) {
+        let card = format!("voice-sample:{key}");
+        if let Some(source) = self.source.as_ref()
+            && source.card == card
+        {
+            if source.playing {
+                self.stop_voice_preview();
+            } else {
+                self.source_toggle();
+            }
+            return;
+        }
+        let Some(bytes) = concat_batch::lang::sample_bytes(sample) else {
+            log::warn!("batch: no bundled voice sample named {sample:?}");
+            return;
+        };
+        let cache_dir = self.host.dirs.data.join("voice-samples");
+        let path = cache_dir.join(sample);
+        if !path.is_file() {
+            let wrote =
+                std::fs::create_dir_all(&cache_dir).and_then(|()| std::fs::write(&path, bytes));
+            if let Err(error) = wrote {
+                log::warn!(
+                    "batch: could not write voice sample {}: {error}",
+                    path.display()
+                );
+                return;
+            }
+        }
+        let summary = match concat_host::media::probe(&path.to_string_lossy()) {
+            Ok(summary) => summary,
+            Err(error) => {
+                self.notify(&crate::host::probe_error(&error), true);
+                return;
+            }
+        };
+        let mut scratch = concat_project::Project::default();
+        let mut mint = IdMint::default();
+        let Ok(Some(media_id)) = commands::apply(
+            &mut scratch,
+            &mut mint,
+            Command::AddMedia {
+                item: summary.to_new_media(),
+            },
+        )
+        .map(|outcome| outcome.created_id) else {
+            return;
+        };
+        let Some(scratch) = self::scratch(&scratch, &media_id) else {
+            return;
+        };
+        self.pause();
+        if let Some(old) = self.source.take() {
+            old.timer.stop();
+        }
+        let clips = Arc::new(concat_export::flatten::flatten_timeline_in(
+            &scratch,
+            None,
+            Some(&cache_dir),
+        ));
+        let duration = scratch
+            .active()
+            .clips
+            .first()
+            .map_or(0.0, |clip| clip.duration);
+        self.host
+            .playback
+            .set_clips(cache_dir, crate::studio::audio_specs(&clips));
+        self.host.playback.seek(0.0);
+        self.source = Some(Source {
+            media_id,
+            name: key.to_owned(),
+            kind: MediaKind::Audio,
+            row: -1,
+            card,
+            clips,
+            duration,
+            time: 0.0,
+            playing: false,
+            timer: slint::Timer::default(),
+        });
+        self.source_toggle();
+    }
+
+    /// Stops any playing voice-sample preview.
+    pub fn stop_voice_preview(&mut self) {
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|s| s.card.starts_with("voice-sample:"))
+        {
+            self.host.playback.pause();
+            if let Some(old) = self.source.take() {
+                old.timer.stop();
+            }
+        }
+    }
+
+    /// The preset key currently playing as a voice preview, if any.
+    pub fn previewing_voice(&self) -> Option<&str> {
+        let source = self.source.as_ref()?;
+        if !source.playing {
+            return None;
+        }
+        source.card.strip_prefix("voice-sample:")
+    }
+
     /// Back to the timeline: its picture on the monitor, its sound in the
     /// speakers, the transport where the playhead was.
     pub fn close_source(&mut self) {

@@ -7,7 +7,6 @@ import { Glyph, Icon } from "../icons.slint";
 import { Button, Modal } from "../primitives/modal.slint";
 import { IconButton } from "../primitives/panel.slint";
 import { Select } from "../primitives/select.slint";
-import { SegmentedControl } from "../primitives/segmented-control.slint";
 
 export struct BatchDialogData {
     open: bool,
@@ -15,8 +14,10 @@ export struct BatchDialogData {
     links: string,
     /// the language profile picked, by its place in the list
     language: int,
-    /// 0 male, 1 female
+    /// the voice preset picked, by its place in the list
     gender: int,
+    /// whether the selected voice sample is currently playing
+    voice-previewing: bool,
     /// why the last Add was refused
     error: string,
     /// a standing note: the queue is in another PAO, the profiles did not read
@@ -92,6 +93,7 @@ export component BatchTextArea inherits Rectangle {
 export component BatchAddDialog inherits Modal {
     in property <BatchDialogData> data;
     in property <[string]> languages;
+    in property <[string]> voices;
     in property <[string]> files;
 
     callback links-edited(text: string);
@@ -99,6 +101,7 @@ export component BatchAddDialog inherits Modal {
     callback remove-file(index: int);
     callback language-changed(index: int);
     callback gender-changed(index: int);
+    callback voice-preview();
     callback add(start: bool);
 
     open: root.data.open;
@@ -216,10 +219,22 @@ export component BatchAddDialog inherits Modal {
                     font-size: Theme.fs-sm;
                 }
 
-                SegmentedControl {
-                    options: [I18n.t("batch.male"), I18n.t("batch.female")];
-                    current: root.data.gender;
-                    changed(index) => { root.gender-changed(index); }
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Select {
+                        horizontal-stretch: 1;
+                        options: root.voices;
+                        current: root.data.gender;
+                        enabled: root.voices.length > 0;
+                        changed(index) => { root.gender-changed(index); }
+                    }
+
+                    Button {
+                        label: root.data.voice-previewing ? I18n.t("batch.stopPreview") : I18n.t("batch.preview");
+                        enabled: root.voices.length > 0;
+                        clicked => { root.voice-preview(); }
+                    }
                 }
             }
         }

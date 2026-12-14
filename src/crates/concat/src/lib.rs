@@ -775,6 +775,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         app.set_batch_tabs(ModelRc::from(models.batch_tabs.clone()));
         app.set_batch_files(ModelRc::from(models.batch_files.clone()));
         app.set_batch_languages(ModelRc::from(models.batch_languages.clone()));
+        app.set_batch_voices(ModelRc::from(models.batch_voices.clone()));
         app.set_batch_review(ModelRc::from(models.batch_review.clone()));
         app.set_batch_closed(ModelRc::from(models.batch_closed.clone()));
         editor.set_text_presets(ModelRc::from(models.text_presets.clone()));
@@ -2413,6 +2414,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         app.on_batch_gender_changed(on_window!(|state, index: i32| {
             state.handle(Msg::Batch(BatchMsg::GenderChanged(index)));
         }));
+        app.on_batch_voice_preview(on_window!(|state| {
+            state.handle(Msg::Batch(BatchMsg::PreviewDialogVoice));
+        }));
         app.on_batch_add(on_window!(|state, start: bool| {
             state.handle(Msg::Batch(BatchMsg::Add { start }));
         }));
@@ -2433,6 +2437,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         }));
         app.on_batch_tab_gender(on_window!(|state, tab: SharedString, index: i32| {
             state.handle(Msg::Batch(BatchMsg::TabGender(id(tab), index)));
+        }));
+        app.on_batch_tab_voice_preview(on_window!(|state, tab: SharedString| {
+            state.handle(Msg::Batch(BatchMsg::PreviewTabVoice(id(tab))));
         }));
         app.on_batch_source_pasted(on_window!(
             |state, tab: SharedString, text: SharedString| {
@@ -2761,6 +2768,12 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         }));
         app.on_settings_batch_concurrency_changed(on_window!(|state, index: i32| {
             state.handle(batch(B::ConcurrencyChanged(index)));
+        }));
+        app.on_settings_batch_voice_changed(on_window!(|state, index: i32| {
+            state.handle(batch(B::VoiceChanged(index)));
+        }));
+        app.on_settings_batch_voice_preview(on_window!(|state| {
+            state.handle(batch(B::PreviewVoice));
         }));
         app.on_settings_batch_verify_changed(on_window!(|state, on: bool| {
             state.handle(batch(B::VerifyChanged(on)));
@@ -3505,7 +3518,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                     panes::batch::Redraw::Batch => {
                         let studio = shell.studio.borrow();
                         let open = studio.session.as_ref().map(|s| s.path());
-                        studio.batch.publish(open, &app, &shell.models);
+                        studio
+                            .batch
+                            .publish(open, studio.previewing_voice(), &app, &shell.models);
                     }
                     panes::batch::Redraw::All => {
                         shell.studio.borrow_mut().refresh_art();

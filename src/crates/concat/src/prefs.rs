@@ -265,6 +265,11 @@ pub struct Preferences {
     /// phone-number prompts in voice, on-screen text and caption. Off by
     /// default.
     pub batch_ad_safe: bool,
+    /// Settings › Batch's default voice preset key (e.g. `"lyn-en"`,
+    /// `"lyn-taglish"`, `"boy-en"`, `"boy-taglish"`). `None` keeps the
+    /// legacy gender + Taglish default.
+    #[serde(default)]
+    pub batch_voice: Option<String>,
     /// The Concat API on a socket while the window is open.
     #[serde(default)]
     pub server: ServerPrefs,

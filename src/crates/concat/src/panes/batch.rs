@@ -71,6 +71,7 @@ pub enum BatchMsg {
     RemoveFile(usize),
     LanguageChanged(i32),
     GenderChanged(i32),
+    PreviewDialogVoice,
     /// Add the dialog's videos as tabs, started or not.
     Add {
         start: bool,
@@ -85,6 +86,7 @@ pub enum BatchMsg {
     Start(String),
     TabLanguage(String, i32),
     TabGender(String, i32),
+    PreviewTabVoice(String),
     /// The page source pasted for a tab whose link failed.
     /// A paste into the box: added to what the tab already holds.
     SourceEdited(String, String),
@@ -106,6 +108,7 @@ pub struct AddDialog {
     files: Vec<PathBuf>,
     language: usize,
     gender: Option<Gender>,
+    voice: Option<String>,
     error: String,
 }
 
@@ -154,9 +157,13 @@ impl BatchPane {
             BatchMsg::OpenDialog => {
                 self.ensure(studio);
                 self.dialog.open = true;
+                self.dialog.voice = studio.prefs.batch_voice.clone();
                 self.dialog.error.clear();
             }
-            BatchMsg::CloseDialog => self.dialog = AddDialog::default(),
+            BatchMsg::CloseDialog => {
+                studio.stop_voice_preview();
+                self.dialog = AddDialog::default();
+            }
             BatchMsg::LinksEdited(text) => self.dialog.links = text,
             BatchMsg::ChooseFiles => {
                 let filter = Some((t("batch.videoFiles"), &["mp4", "MP4"][..]));
@@ -185,7 +192,29 @@ impl BatchPane {
                     self.dialog.language = index as usize;
                 }
             }
-            BatchMsg::GenderChanged(index) => self.dialog.gender = Some(gender_of(index)),
+            BatchMsg::GenderChanged(index) => {
+                studio.stop_voice_preview();
+                let picked = self
+                    .dialog_presets()
+                    .get(usize::try_from(index).unwrap_or(usize::MAX))
+                    .map(|p| (p.key.clone(), p.gender));
+                if let Some((key, gender)) = picked {
+                    self.dialog.voice = Some(key);
+                    self.dialog.gender = Some(gender);
+                } else {
+                    self.dialog.gender = Some(gender_of(index));
+                }
+            }
+            BatchMsg::PreviewDialogVoice => {
+                let presets = self.dialog_presets();
+                let chosen = crate::panes::batch_settings::selected_voice_index(
+                    presets,
+                    self.dialog.voice.as_deref(),
+                );
+                if let Some(preset) = presets.get(chosen) {
+                    studio.preview_voice_sample(&preset.key, &preset.sample);
+                }
+            }
             BatchMsg::Add { start } => self.add(start, studio),
             BatchMsg::Select(id) => self.select(id, studio),
             BatchMsg::Close(id) => {
@@ -228,9 +257,30 @@ impl BatchPane {
                 }
             }
             BatchMsg::TabGender(id, index) => {
+                studio.stop_voice_preview();
                 let language = self.tab(&id).map(|tab| tab.language.clone());
-                if let (Some(language), Some(supervisor)) = (language, &mut self.supervisor) {
-                    supervisor.set_options(&id, &language, gender_of(index));
+                let preset = language
+                    .as_deref()
+                    .and_then(|lang| self.presets_for(lang).get(usize::try_from(index).ok()?))
+                    .cloned();
+                if let Some(supervisor) = &mut self.supervisor {
+                    if let Some(preset) = preset {
+                        supervisor.set_voice(&id, Some(preset.key), preset.gender);
+                    } else if let Some(language) = language {
+                        supervisor.set_options(&id, &language, gender_of(index));
+                    }
+                }
+            }
+            BatchMsg::PreviewTabVoice(id) => {
+                if let Some(tab) = self.tab(&id) {
+                    let presets = self.presets_for(&tab.language);
+                    let chosen = crate::panes::batch_settings::selected_voice_index(
+                        presets,
+                        tab.voice.as_deref(),
+                    );
+                    if let Some(preset) = presets.get(chosen) {
+                        studio.preview_voice_sample(&preset.key, &preset.sample);
+                    }
                 }
             }
             // The box keeps no text: each paste arrives once, as it was
@@ -427,13 +477,31 @@ impl BatchPane {
             return;
         };
         let language = profile.id.clone();
-        let gender = self.dialog.gender.unwrap_or(Gender::Female);
+        let presets = profile.voices.clone();
+        let voice = self
+            .dialog
+            .voice
+            .clone()
+            .or_else(|| studio.prefs.batch_voice.clone())
+            .or_else(|| presets.first().map(|p| p.key.clone()));
+        let gender = voice
+            .as_deref()
+            .and_then(|k| presets.iter().find(|p| p.key == k))
+            .map(|p| p.gender)
+            .or(self.dialog.gender)
+            .unwrap_or(Gender::Female);
         let Some(supervisor) = &mut self.supervisor else {
             self.dialog.error = self.lock_note.clone();
             return;
         };
+        studio.stop_voice_preview();
         let count = sources.len();
         let ids = supervisor.add(sources, &language, gender, start);
+        if let Some(key) = voice {
+            for id in &ids {
+                supervisor.set_voice(id, Some(key.clone()), gender);
+            }
+        }
         log::info!("batch: {count} video(s) added, started: {start}");
         self.dialog = AddDialog::default();
         if start && let Some(first) = ids.into_iter().next() {
@@ -484,14 +552,51 @@ impl BatchPane {
         }
     }
 
+    fn dialog_presets(&self) -> &[concat_batch::lang::VoicePreset] {
+        self.languages
+            .get(self.dialog.language)
+            .map(|p| p.voices.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn presets_for(&self, language_id: &str) -> &[concat_batch::lang::VoicePreset] {
+        self.languages
+            .iter()
+            .find(|p| p.id == language_id)
+            .or_else(|| self.languages.first())
+            .map(|p| p.voices.as_slice())
+            .unwrap_or(&[])
+    }
+
     /// Puts the tabs, the dialog and the panel on the window.
     /// `open` is the folder of the project open in the editor, if any.
-    pub fn publish(&self, open: Option<&str>, app: &App, models: &Models) {
+    pub fn publish(
+        &self,
+        open: Option<&str>,
+        previewing: Option<&str>,
+        app: &App,
+        models: &Models,
+    ) {
         sync(
             &models.batch_languages,
             self.languages
                 .iter()
                 .map(|p| SharedString::from(p.label.as_str()))
+                .collect(),
+        );
+        let locale = crate::i18n::current();
+        let active_presets = if self.dialog.open {
+            self.dialog_presets()
+        } else if let Some(tab) = self.selected.as_deref().and_then(|id| self.tab(id)) {
+            self.presets_for(&tab.language)
+        } else {
+            self.dialog_presets()
+        };
+        sync(
+            &models.batch_voices,
+            active_presets
+                .iter()
+                .map(|p| SharedString::from(p.display_name(&locale)))
                 .collect(),
         );
         sync(
@@ -544,11 +649,20 @@ impl BatchPane {
         } else {
             self.lock_note.clone()
         };
+        let dialog_presets = self.dialog_presets();
+        let dialog_voice_idx = crate::panes::batch_settings::selected_voice_index(
+            dialog_presets,
+            self.dialog.voice.as_deref(),
+        );
+        let dialog_previewing = dialog_presets
+            .get(dialog_voice_idx)
+            .is_some_and(|p| previewing == Some(p.key.as_str()));
         let dialog = BatchDialogData {
             open: self.dialog.open,
             links: self.dialog.links.as_str().into(),
             language: self.dialog.language as i32,
-            gender: gender_index(self.dialog.gender.unwrap_or(Gender::Female)),
+            gender: dialog_voice_idx as i32,
+            voice_previewing: dialog_previewing,
             error: self.dialog.error.as_str().into(),
             note: note.into(),
             can_add: self.supervisor.is_some() && !self.languages.is_empty(),
@@ -565,13 +679,15 @@ impl BatchPane {
             _ => Vec::new(),
         };
         sync(&models.batch_review, review);
-        let panel = tab.map(|tab| self.panel(tab, open)).unwrap_or_default();
+        let panel = tab
+            .map(|tab| self.panel(tab, open, previewing))
+            .unwrap_or_default();
         if app.get_batch_panel() != panel {
             app.set_batch_panel(panel);
         }
     }
 
-    fn panel(&self, tab: &Tab, open: Option<&str>) -> BatchPanelData {
+    fn panel(&self, tab: &Tab, open: Option<&str>, previewing: Option<&str>) -> BatchPanelData {
         let state = shown(tab);
         let done = matches!(state, Shown::Done | Shown::NeedsReview);
         // The strip speaks of the project in the editor: only when that is
@@ -611,7 +727,21 @@ impl BatchPane {
                 .iter()
                 .position(|p| p.id == tab.language)
                 .map_or(-1, |i| i as i32),
-            gender: gender_index(tab.gender),
+            gender: {
+                let presets = self.presets_for(&tab.language);
+                crate::panes::batch_settings::selected_voice_index(presets, tab.voice.as_deref())
+                    as i32
+            },
+            voice_previewing: {
+                let presets = self.presets_for(&tab.language);
+                let idx = crate::panes::batch_settings::selected_voice_index(
+                    presets,
+                    tab.voice.as_deref(),
+                );
+                presets
+                    .get(idx)
+                    .is_some_and(|p| previewing == Some(p.key.as_str()))
+            },
             editable: tab.state == JobState::Queued,
             pasted: if pasted == 0 {
                 SharedString::default()
@@ -685,13 +815,6 @@ fn gender_of(index: i32) -> Gender {
         Gender::Male
     } else {
         Gender::Female
-    }
-}
-
-fn gender_index(gender: Gender) -> i32 {
-    match gender {
-        Gender::Male => 0,
-        Gender::Female => 1,
     }
 }
 
@@ -836,6 +959,7 @@ mod tests {
             step_fraction: 0.0,
             caption: None,
             started,
+            voice: None,
         }
     }
 

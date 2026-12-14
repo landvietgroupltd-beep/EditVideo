@@ -78,6 +78,9 @@ pub struct Tab {
     /// starting waits `Queued` and no worker is given to it.
     #[serde(default = "started_by_default")]
     pub started: bool,
+    /// Optional voice preset key (e.g. `"lyn-en"`, `"boy-en"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
 }
 
 /// A tab whose state, progress or caption changed in a tick.
@@ -152,6 +155,8 @@ pub struct JobSettings {
     /// Whether the jobs rewrite claims for Facebook ad policy; off unless the
     /// settings turn it on.
     pub ad_safe: bool,
+    /// Default voice preset key copied into new jobs, or `None` for legacy.
+    pub voice: Option<String>,
 }
 
 impl JobSettings {
@@ -178,6 +183,12 @@ impl JobSettings {
             verify: prefs.batch_verify,
             voice_single_take: prefs.batch_single_take,
             ad_safe: prefs.batch_ad_safe,
+            voice: prefs
+                .batch_voice
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
         }
     }
 }
@@ -307,6 +318,7 @@ impl Supervisor {
                 step_fraction: 0.0,
                 caption: None,
                 started: start,
+                voice: self.settings.voice.clone(),
             });
             ids.push(id);
         }
@@ -346,6 +358,24 @@ impl Supervisor {
             return false;
         };
         tab.language = language.to_owned();
+        tab.gender = gender;
+        self.save();
+        true
+    }
+
+    /// Changes the voice preset (and matching gender) of a queued tab.
+    pub fn set_voice(&mut self, id: &str, voice: Option<String>, gender: Gender) -> bool {
+        if self.workers.contains_key(id) || self.fetches.contains_key(id) {
+            return false;
+        }
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id && t.state == JobState::Queued)
+        else {
+            return false;
+        };
+        tab.voice = voice;
         tab.gender = gender;
         self.save();
         true
@@ -572,7 +602,7 @@ impl Supervisor {
             verify: self.settings.verify,
             voice_single_take: self.settings.voice_single_take,
             ad_safe: self.settings.ad_safe,
-            voice: None,
+            voice: tab.voice.clone().or_else(|| self.settings.voice.clone()),
         };
         let folder = tab.project_dir.join("batch");
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -1023,6 +1053,7 @@ mod tests {
                 verify: false,
                 voice_single_take: false,
                 ad_safe: false,
+                voice: None,
             },
         );
         let (program, args) = fake_worker();
@@ -1132,6 +1163,12 @@ mod tests {
         assert!(!defaults.ad_safe);
         checking.batch_ad_safe = true;
         assert!(JobSettings::from_prefs(&checking).ad_safe);
+        assert_eq!(defaults.voice, None);
+        checking.batch_voice = Some("boy-en".into());
+        assert_eq!(
+            JobSettings::from_prefs(&checking).voice.as_deref(),
+            Some("boy-en")
+        );
     }
 
     #[test]
@@ -1148,6 +1185,7 @@ mod tests {
             verify: true,
             voice_single_take: true,
             ad_safe: true,
+            voice: Some("boy-en".into()),
         });
         let second = s.add(links(1), "ph", Gender::Female, false);
         assert!(
@@ -1167,6 +1205,7 @@ mod tests {
         assert!(spec.verify);
         assert!(spec.voice_single_take);
         assert!(spec.ad_safe);
+        assert_eq!(spec.voice.as_deref(), Some("boy-en"));
         s.cancel(&first[0]);
     }
 
@@ -1446,6 +1485,7 @@ mod tests {
             step_fraction: 0.4,
             caption: None,
             started: true,
+            voice: None,
         };
         finish(&mut tab, Some(1));
         assert!(matches!(tab.state, JobState::Failed(_)));
