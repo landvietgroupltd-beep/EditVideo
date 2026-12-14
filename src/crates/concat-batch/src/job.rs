@@ -83,10 +83,11 @@ pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash";
 /// (its voice times are then set on the separated voice stem, see
 /// `wav::align_voice`). A heavier model chosen in Settings still applies.
 pub const DEFAULT_AGY_MODEL: &str = "gemini-4-carbon-low";
-/// The Antigravity model the questions that read no video are asked with
-/// (the script, the rewrites, the caption): a lighter model answers them
-/// in seconds, whatever model the job reads the video with.
-pub const FAST_AGY_MODEL: &str = "gemini-4-carbon-low";
+/// The Antigravity model the text-only translation and copywriting steps use
+/// (Script, long-line Rewrite, Caption): the highest Antigravity model
+/// (`claude-opus-5-5-high`) for the best translation and voiceover quality,
+/// falling back to the job's video model if unavailable.
+pub const FAST_AGY_MODEL: &str = "claude-opus-5-5-high";
 
 fn default_gemini_model() -> String {
     DEFAULT_GEMINI_MODEL.to_owned()
