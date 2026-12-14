@@ -23,15 +23,17 @@ use std::sync::OnceLock;
 use concat_text::{Align, Fonts, TitleStyle};
 
 /// The least room left between a box and the frame's edge, as a share of
-/// the frame's width; the same pixels above and below.
-pub const MARGIN: f64 = 0.02;
+/// the frame's width; 0.0 allows full-width subtitle bands to reach both
+/// edges cleanly without leaving strips of the original band visible.
+pub const MARGIN: f64 = 0.0;
 /// The air between the words and the box's edge on every side, as a share
 /// of the box's own height (before any growth).
-const PAD: f64 = 0.12;
-/// The words' starting size as a share of the box's height.
-const FONT_START: f64 = 0.6;
+const PAD: f64 = 0.10;
+/// The words' starting size as a share of the box's height: scales up
+/// proportionally when the cover box is tall.
+const FONT_START: f64 = 0.68;
 /// Each step down in size keeps this much of the last.
-const FONT_STEP: f64 = 0.9;
+const FONT_STEP: f64 = 0.94;
 /// The smallest size a cover's words are set at, as a fraction of frame
 /// height: below it a caption cannot be read on a phone.
 pub const FONT_MIN: f64 = 0.032;

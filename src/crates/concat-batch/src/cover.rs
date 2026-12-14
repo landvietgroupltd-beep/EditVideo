@@ -68,16 +68,16 @@ pub struct MovingCover {
     pub keys: Vec<CoverKey>,
 }
 
-/// Growth of the box on each side, as a share of its own size: 10% each
-/// side (20% total) so old letters never peek out at the edges.
-const GROW: f64 = 0.10;
+/// Growth of the box on each side, as a share of its own size: 12% each
+/// side so old letters and band borders never peek out at the edges.
+const GROW: f64 = 0.12;
 /// Minimum extra margin on each side as a fraction of frame width/height,
 /// so even narrow or short boxes comfortably cover the old text.
-const MIN_PAD_X: f64 = 0.016;
-const MIN_PAD_Y: f64 = 0.016;
-/// The corner radius as a share of the box's height: visibly rounded pill
-/// corners that look clean over video.
-const RADIUS: f64 = 0.28;
+const MIN_PAD_X: f64 = 0.020;
+const MIN_PAD_Y: f64 = 0.020;
+/// Subtle corner radius as a share of the box's height: small clean
+/// rounding so the old band's sharp corners never peek out behind it.
+const RADIUS: f64 = 0.08;
 /// Pieces of one caption whose times are this close, in seconds (two
 /// frames at 30 fps), are one moving caption.
 pub(crate) const TOUCH: f64 = 0.07;
@@ -87,16 +87,18 @@ pub(crate) const TOUCH: f64 = 0.07;
 const HOLD: f64 = 1.0 / 60.0;
 
 /// The grown box as frame fractions: centre x, centre y, width, height.
+/// Wide subtitle bands (`w >= 0.78`) snap to full frame width (`1.0`) so
+/// the old edge-to-edge band never peeks out on the left or right.
 fn grown(box_permille: [u16; 4]) -> (f64, f64, f64, f64) {
     let [x, y, w, h] = box_permille.map(|v| f64::from(v) / 1000.0);
     let pad_x = (w * GROW).max(MIN_PAD_X);
     let pad_y = (h * GROW).max(MIN_PAD_Y);
-    (
-        x + w / 2.0,
-        y + h / 2.0,
-        (w + 2.0 * pad_x).min(1.0),
-        (h + 2.0 * pad_y).min(1.0),
-    )
+    let (cx, gw) = if w >= 0.78 {
+        (0.5, 1.0)
+    } else {
+        (x + w / 2.0, (w + 2.0 * pad_x).min(1.0))
+    };
+    (cx, y + h / 2.0, gw, (h + 2.0 * pad_y).min(1.0))
 }
 
 /// `cover`'s look: a rounded plate the grown box's size, held inside the
@@ -547,8 +549,9 @@ mod tests {
     /// the frame's centre keeps 2 % of the frame's width clear of every
     /// edge.
     fn inside(x: f64, y: f64, w: f64, h: f64, frame_w: u32, frame_h: u32) -> bool {
-        let margin_y = 0.02 * f64::from(frame_w) / f64::from(frame_h);
-        x.abs() + w / 2.0 <= 0.5 - 0.02 + 1e-9 && y.abs() + h / 2.0 <= 0.5 - margin_y + 1e-9
+        let margin_y = cover_fit::MARGIN * f64::from(frame_w) / f64::from(frame_h);
+        x.abs() + w / 2.0 <= 0.5 - cover_fit::MARGIN + 1e-9
+            && y.abs() + h / 2.0 <= 0.5 - margin_y + 1e-9
     }
 
     #[test]
