@@ -66,6 +66,11 @@ pub struct JobSpec {
     /// ad policy. Off by default, and for older job files.
     #[serde(default)]
     pub ad_safe: bool,
+    /// Optional voice preset key (e.g. `"lyn-en"`, `"boy-en"`, `"lyn-taglish"`,
+    /// `"boy-taglish"`). When `None`, the voice comes from `gender` and the
+    /// language profile's default voice style (legacy behaviour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
 }
 
 /// The Gemini API model a job uses when none is named: a Flash model the
@@ -219,6 +224,7 @@ mod tests {
                 verify: true,
                 voice_single_take: true,
                 ad_safe: true,
+                voice: Some("boy-en".into()),
             };
             let text = serde_json::to_string(&spec).unwrap();
             assert_eq!(serde_json::from_str::<JobSpec>(&text).unwrap(), spec);
@@ -236,6 +242,7 @@ mod tests {
         assert!(!spec.verify);
         assert!(!spec.voice_single_take);
         assert!(!spec.ad_safe);
+        assert_eq!(spec.voice, None);
     }
 
     /// A job file from before the choice does not re-check with the AI.

@@ -43,7 +43,7 @@ use crate::download::{self, DownloadError};
 use crate::edges;
 use crate::fit::{self, Fit, Slot};
 use crate::gemini::GeminiError;
-use crate::job::{Gender, JobSpec, JobState, Progress, Source, Step};
+use crate::job::{JobSpec, JobState, Progress, Source, Step};
 use crate::lang::LanguageProfile;
 use crate::prompts;
 use crate::scene;
@@ -586,6 +586,10 @@ impl Job<'_> {
         let mut analysis = self.analysis()?;
         let shown = serde_json::to_string_pretty(&analysis).map_err(|e| e.to_string())?;
         let seconds = script::segment_seconds(&analysis);
+        let resolved = self
+            .env
+            .profile
+            .resolve_voice(self.spec.voice.as_deref(), self.spec.gender);
         let profile = &self.env.profile;
         let prompt_name = if self.spec.ad_safe {
             "script-adsafe"
@@ -595,7 +599,7 @@ impl Job<'_> {
         let prompt = self.prompt(
             prompt_name,
             &[
-                ("voice_language", &profile.gemini_voice_language),
+                ("voice_language", &resolved.voice_language),
                 ("text_language", &profile.gemini_text_language),
                 ("seconds", &seconds),
                 ("analysis", &shown),
@@ -682,17 +686,16 @@ impl Job<'_> {
 
     fn voice(&mut self) -> Done {
         let profile = &self.env.profile;
-        let (voice_id, which) = match self.spec.gender {
-            Gender::Male => (profile.voice_male.clone(), "voice_male"),
-            Gender::Female => (profile.voice_female.clone(), "voice_female"),
-        };
+        let resolved = profile.resolve_voice(self.spec.voice.as_deref(), self.spec.gender);
+        let voice_id = resolved.voice_id;
+        let which = resolved.field_name;
         if voice_id.trim().is_empty() || voice_id.starts_with("TODO") {
             return Err(Stop::Failed(format!(
                 "the {} language has no ElevenLabs voice yet: set {which} in batch-languages.json",
                 profile.id
             )));
         }
-        let language = profile.elevenlabs_language_code.clone();
+        let language = resolved.elevenlabs_language_code;
         let model = profile.elevenlabs_model.clone();
         let mut analysis = self.analysis()?;
         let script = self.script()?;
@@ -912,6 +915,10 @@ impl Job<'_> {
             .map(|(n, &(_, s))| format!("seg {n}: {s:.1} s"))
             .collect::<Vec<_>>()
             .join("\n");
+        let resolved = self
+            .env
+            .profile
+            .resolve_voice(self.spec.voice.as_deref(), self.spec.gender);
         let profile = &self.env.profile;
         let prompt_name = if self.spec.ad_safe {
             "script-adsafe"
@@ -921,7 +928,7 @@ impl Job<'_> {
         let prompt = self.prompt(
             prompt_name,
             &[
-                ("voice_language", &profile.gemini_voice_language),
+                ("voice_language", &resolved.voice_language),
                 ("text_language", &profile.gemini_text_language),
                 ("seconds", &seconds),
                 ("analysis", &shown),
@@ -2943,6 +2950,7 @@ mod tests {
             verify: false,
             voice_single_take: false,
             ad_safe: false,
+            voice: None,
         }
     }
 
@@ -4254,5 +4262,29 @@ mod tests {
             kind: TextKind::Graphic,
         };
         assert_eq!(text_of((0, &cover)).kind, TextKind::Graphic);
+    }
+
+    #[test]
+    fn english_preset_uses_english_rewrite_instruction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = crate::lang::load(tmp.path()).unwrap().remove(0);
+        let resolved = profile.resolve_voice(Some("boy-en"), crate::job::Gender::Male);
+        let prompt = prompts::fill(
+            &prompts::load(tmp.path(), "script"),
+            &[
+                ("voice_language", &resolved.voice_language),
+                ("text_language", &profile.gemini_text_language),
+                ("seconds", "seg 0: 2.0 s"),
+                ("analysis", "{}"),
+            ],
+        );
+        assert!(
+            prompt.contains("Natural English"),
+            "expected English rewrite instruction in prompt"
+        );
+        assert!(
+            !prompt.contains("the voice script in Taglish"),
+            "rewrite prompt must not ask for Taglish when English preset is chosen"
+        );
     }
 }

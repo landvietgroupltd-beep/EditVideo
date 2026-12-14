@@ -8,6 +8,52 @@
     "elevenlabs_model": "eleven_v3",
     "voice_male": "sXmQtIh1TPtty63PTU6Q",
     "voice_female": "XyQ3jGZPaU6opQOfUVJ6",
+    "voices": [
+      {
+        "key": "lyn-en",
+        "label": {
+          "en": "Lyn — female, English",
+          "vi": "Lyn — nữ, tiếng Anh"
+        },
+        "voice_id": "XyQ3jGZPaU6opQOfUVJ6",
+        "gender": "Female",
+        "voice_style": "english",
+        "sample": "lyn-en.mp3"
+      },
+      {
+        "key": "lyn-taglish",
+        "label": {
+          "en": "Lyn — female, Taglish",
+          "vi": "Lyn — nữ, Taglish"
+        },
+        "voice_id": "XyQ3jGZPaU6opQOfUVJ6",
+        "gender": "Female",
+        "voice_style": "taglish",
+        "sample": "lyn-taglish.mp3"
+      },
+      {
+        "key": "boy-en",
+        "label": {
+          "en": "Boy — male, English",
+          "vi": "Boy — nam, tiếng Anh"
+        },
+        "voice_id": "sXmQtIh1TPtty63PTU6Q",
+        "gender": "Male",
+        "voice_style": "english",
+        "sample": "boy-en.mp3"
+      },
+      {
+        "key": "boy-taglish",
+        "label": {
+          "en": "Boy — male, Taglish",
+          "vi": "Boy — nam, Taglish"
+        },
+        "voice_id": "sXmQtIh1TPtty63PTU6Q",
+        "gender": "Male",
+        "voice_style": "taglish",
+        "sample": "boy-taglish.mp3"
+      }
+    ],
     "_voices": {
       "voice_male": "Boy Advertising",
       "voice_female": "Lyn Advertising - Commercial Promo VO"

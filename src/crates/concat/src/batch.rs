@@ -572,6 +572,7 @@ impl Supervisor {
             verify: self.settings.verify,
             voice_single_take: self.settings.voice_single_take,
             ad_safe: self.settings.ad_safe,
+            voice: None,
         };
         let folder = tab.project_dir.join("batch");
         std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
