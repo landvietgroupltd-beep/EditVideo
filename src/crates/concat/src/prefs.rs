@@ -253,9 +253,9 @@ pub struct Preferences {
     /// How many batch jobs run at once; absent is 1, a video at a time.
     pub batch_concurrency: Option<u8>,
     /// Settings › Batch's "Re-check with AI": each job exports a draft and
-    /// asks the AI what old text still shows. Off by default, since it
-    /// adds minutes to every video.
-    pub batch_verify: bool,
+    /// asks the AI what old text still shows (up to 2 rounds), fixing any
+    /// leftovers before the final export. On by default.
+    pub batch_verify: Option<bool>,
     /// Settings › Batch's "One voice for the whole video": each job reads
     /// all its lines in one ElevenLabs call, so the accent never changes
     /// between lines. Off by default.
@@ -406,6 +406,11 @@ impl Preferences {
     /// Whether videos get scrub copies; see `scrub_copies`.
     pub fn scrub_copies(&self) -> bool {
         self.scrub_copies.unwrap_or(!cfg!(target_os = "ios"))
+    }
+
+    /// Whether batch jobs re-check covers with AI before final export; on by default.
+    pub fn batch_verify(&self) -> bool {
+        self.batch_verify.unwrap_or(true)
     }
 
     /// Which of `names` — the theme's accents, in its order — the remembered

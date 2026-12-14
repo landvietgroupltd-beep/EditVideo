@@ -140,6 +140,8 @@ struct Info {
     id: String,
     export: Option<String>,
     steps: i32,
+    caption: Option<String>,
+    script: String,
 }
 
 /// What a tick changed, and so what has to be redrawn.
@@ -347,6 +349,8 @@ impl BatchPane {
                 id: tab.id.clone(),
                 export: export_path(&tab.project_dir),
                 steps: steps_done(&tab.project_dir),
+                caption: read_caption(&tab.project_dir),
+                script: read_script_summary(&tab.project_dir),
             });
     }
 
@@ -752,9 +756,51 @@ impl BatchPane {
                 .and_then(|info| info.export.clone())
                 .unwrap_or_default()
                 .into(),
-            caption: tab.caption.clone().unwrap_or_default().into(),
+            caption: info
+                .and_then(|info| info.caption.clone())
+                .or_else(|| tab.caption.clone())
+                .unwrap_or_default()
+                .into(),
+            script: info
+                .map(|info| info.script.clone())
+                .unwrap_or_default()
+                .into(),
         }
     }
+}
+
+fn read_caption(project_dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(project_dir.join("batch").join(Step::Caption.file()))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_script_summary(project_dir: &std::path::Path) -> String {
+    let Ok(raw) = std::fs::read_to_string(project_dir.join("batch").join(Step::Script.file()))
+    else {
+        return String::new();
+    };
+    let Ok(script) = serde_json::from_str::<concat_batch::script::Script>(&raw) else {
+        return String::new();
+    };
+    let mut out = Vec::new();
+    if !script.voice.is_empty() {
+        out.push("VOICE:".to_owned());
+        for (i, line) in script.voice.iter().enumerate() {
+            out.push(format!("{}. {}", i + 1, line.text.trim()));
+        }
+    }
+    if !script.texts.is_empty() {
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push("TEXT:".to_owned());
+        for (i, line) in script.texts.iter().enumerate() {
+            out.push(format!("{}. {}", i + 1, line.text.trim()));
+        }
+    }
+    out.join("\n")
 }
 
 /// [`BatchPane::tick`] on the studio's pane.

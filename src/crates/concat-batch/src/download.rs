@@ -149,9 +149,16 @@ fn percent_in(line: &str) -> Option<f32> {
 /// user's help.
 fn needs_source(text: &str) -> bool {
     let t = text.to_lowercase();
-    ["login", "private", "cannot parse data", "no video formats"]
-        .iter()
-        .any(|k| t.contains(k))
+    [
+        "login",
+        "private",
+        "age-restricted",
+        "authentication",
+        "cannot parse data",
+        "no video formats",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
 }
 
 /// Run yt-dlp on `link`, writing `out` by way of `out.part`. `progress`

@@ -146,6 +146,8 @@
   "batch.queueLockFailed": "PAO không mở được danh sách video: {0}",
   "batch.removeFile": "Bỏ khỏi danh sách",
   "batch.runAgain": "Chạy lại",
+  "batch.scriptAndCaption": "Nội dung & Caption",
+  "batch.scriptLabel": "Nội dung dịch",
   "batch.settings.adSafe": "Chế độ an toàn quảng cáo (chính sách Facebook)",
   "batch.settings.adSafeHint": "Viết lại lời thoại, chữ trên video và caption để tránh cam kết giảm cân/thời gian, khan hiếm ảo và kêu gọi để lại số điện thoại theo chính sách quảng cáo Facebook. Mặc định tắt.",
   "batch.settings.agyChecking": "Đang kiểm tra Antigravity…",

@@ -180,7 +180,7 @@ impl JobSettings {
             ai_backend,
             gemini_model: named(&prefs.gemini_model, DEFAULT_GEMINI_MODEL),
             agy_model: named(&prefs.agy_model, DEFAULT_AGY_MODEL),
-            verify: prefs.batch_verify,
+            verify: prefs.batch_verify(),
             voice_single_take: prefs.batch_single_take,
             ad_safe: prefs.batch_ad_safe,
             voice: prefs
@@ -1129,7 +1129,7 @@ mod tests {
     fn settings_come_from_the_preferences() {
         let defaults = JobSettings::from_prefs(&Preferences::default());
         assert_eq!(defaults.concurrency, 1);
-        assert!(!defaults.verify);
+        assert!(defaults.verify);
         assert_eq!(default_concurrency(), 1);
         assert_eq!(defaults.ai_backend, AiBackend::Auto);
         assert_eq!(defaults.gemini_model, DEFAULT_GEMINI_MODEL);
@@ -1155,8 +1155,8 @@ mod tests {
         assert_eq!(chosen(0), 1);
         assert_eq!(chosen(40), MAX_CONCURRENCY);
         let mut checking = Preferences::default();
-        checking.batch_verify = true;
-        assert!(JobSettings::from_prefs(&checking).verify);
+        checking.batch_verify = Some(false);
+        assert!(!JobSettings::from_prefs(&checking).verify);
         assert!(!defaults.voice_single_take);
         checking.batch_single_take = true;
         assert!(JobSettings::from_prefs(&checking).voice_single_take);

@@ -296,7 +296,7 @@ impl BatchSettings {
                     "settings: Batch AI re-check {}",
                     if on { "on" } else { "off" }
                 );
-                studio.prefs.batch_verify = on;
+                studio.prefs.batch_verify = Some(on);
                 Self::save(studio);
             }
             BatchSettingsMsg::SingleTakeChanged(on) => {

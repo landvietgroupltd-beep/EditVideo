@@ -146,6 +146,8 @@
   "batch.queueLockFailed": "PAO could not take the video queue: {0}",
   "batch.removeFile": "Remove from the list",
   "batch.runAgain": "Run again",
+  "batch.scriptAndCaption": "Script & Caption",
+  "batch.scriptLabel": "Translated script",
   "batch.settings.adSafe": "Ad-safe mode (Facebook ad policy)",
   "batch.settings.adSafeHint": "Rewrite body/weight claims, time promises, fake scarcity and phone-number prompts in voice, on-screen text and caption to fit Facebook ad policy. Off by default.",
   "batch.settings.agyChecking": "Looking for Antigravity…",

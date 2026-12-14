@@ -51,9 +51,9 @@ pub struct JobSpec {
     #[serde(default = "default_agy_model")]
     pub agy_model: String,
     /// Whether the Verify step exports a draft and asks the AI what old
-    /// text still shows (one round). Off by default, and for a job file
-    /// written before there was a choice: the build's own review stands.
-    #[serde(default)]
+    /// text still shows (up to 2 rounds), fixing any leftovers before the
+    /// final export. On by default.
+    #[serde(default = "default_verify")]
     pub verify: bool,
     /// Whether the Voice step reads every line in one ElevenLabs call, so
     /// the accent never changes between lines, and finds each line's start
@@ -94,6 +94,10 @@ fn default_gemini_model() -> String {
 
 fn default_agy_model() -> String {
     DEFAULT_AGY_MODEL.to_owned()
+}
+
+fn default_verify() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,20 +243,20 @@ mod tests {
         assert_eq!(spec.agy_model, DEFAULT_AGY_MODEL);
         assert_eq!(spec.agy_model, "gemini-4-carbon-low");
         assert_eq!(spec.gemini_model, "gemini-3.5-flash");
-        assert!(!spec.verify);
+        assert!(spec.verify);
         assert!(!spec.voice_single_take);
         assert!(!spec.ad_safe);
         assert_eq!(spec.voice, None);
     }
 
-    /// A job file from before the choice does not re-check with the AI.
+    /// A job file without `verify` defaults to verifying covers before export.
     #[test]
-    fn a_job_file_without_verify_does_not_verify() {
+    fn a_job_file_without_verify_verifies_by_default() {
         let old = r#"{"id":"j","source":{"Url":"https://fb.watch/x"},"language":"ph","gender":"Female","project_dir":"p","ai_backend":"Antigravity","agy_model":"gemini-4-carbon-medium"}"#;
         let spec: JobSpec = serde_json::from_str(old).unwrap();
-        assert!(!spec.verify);
-        let on = r#"{"id":"j","source":{"File":"a.mp4"},"language":"ph","gender":"Male","project_dir":"p","verify":true}"#;
-        assert!(serde_json::from_str::<JobSpec>(on).unwrap().verify);
+        assert!(spec.verify);
+        let off = r#"{"id":"j","source":{"File":"a.mp4"},"language":"ph","gender":"Male","project_dir":"p","verify":false}"#;
+        assert!(!serde_json::from_str::<JobSpec>(off).unwrap().verify);
     }
 
     #[test]

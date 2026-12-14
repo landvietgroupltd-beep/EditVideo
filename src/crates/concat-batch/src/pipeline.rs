@@ -97,7 +97,7 @@ const SLOT_SIZE: f64 = 0.4;
 /// one plate: both covers take the box around the two.
 const SNAP: u16 = 20;
 /// How much a cover grows when text still peeks out of it.
-const GROW_LEFTOVER: f64 = 0.04;
+const GROW_LEFTOVER: f64 = 0.12;
 /// A box over this much of the frame, in per-mille squared, cannot be
 /// covered without hiding the picture (spec section 5.7).
 const MAX_COVER_AREA: u32 = 500_000;
@@ -1018,7 +1018,7 @@ impl Job<'_> {
         let mut review: Vec<String> = duck_review.into_iter().collect();
         let cancel = &*self.env.cancel;
         let cuts = scene_cuts(&source, &info, cancel);
-        let covers = covers_for(
+        let mut covers = covers_for(
             &analysis,
             &script,
             &info,
@@ -1027,6 +1027,7 @@ impl Job<'_> {
             cancel,
             &mut review,
         )?;
+        close_slot_gaps(&mut covers);
         self.tell(Step::Build, 0.8, "covering the old text");
         let (clips, grown) = place_covers(&mut self.env.api, &project, &covers, (width, height))?;
         review.extend(grown);
@@ -1150,48 +1151,51 @@ impl Job<'_> {
         // What the placing said of covers that had to grow or had no room.
         let mut grown_notes = Vec::new();
         let mut replaced_covers = false;
-        // One round: one draft, one answer, and what it found covered
-        // without another check.
-        let round = 0;
-        self.tell(Step::Verify, 0.0, "exporting a draft to check");
-        let _ = std::fs::remove_file(&draft);
-        let spec = ExportSpec {
-            output: draft.to_string_lossy().into_owned(),
-            width: Some(DRAFT_WIDTH),
-            height: Some(draft_height),
-            codec: Some("h264".into()),
-            preset: Some("veryfast".into()),
-            crf: Some(28),
-            ..ExportSpec::default()
-        };
-        let began = Instant::now();
-        self.export_and_wait(spec, Step::Verify)?;
-        log::info!(
-            "verify round {round}: draft exported in {:.1} s",
-            began.elapsed().as_secs_f64()
-        );
-        let ai = self.env.ai.name().to_owned();
-        self.tell(
-            Step::Verify,
-            0.5,
-            &format!("asking {ai} what old text is left"),
-        );
-        let video = self.upload(&draft)?;
-        let prompt = self.prompt(
-            "verify",
-            &[("text_language", &self.env.profile.gemini_text_language)],
-        );
-        let schema = analysis::texts_schema();
-        let began = Instant::now();
-        let reply = self.ask_json(&prompt, std::slice::from_ref(&video), &schema)?;
-        log::info!(
-            "verify round {round}: {ai} answered in {:.1} s",
-            began.elapsed().as_secs_f64()
-        );
-        let leftovers = leftovers(analysis::parse(reply, info.duration)?, round);
-        if leftovers.is_empty() {
-            log::info!("no old text left after the build");
-        } else {
+        // Up to two rounds: export a fast draft, ask the AI what old text is
+        // still visible, grow/add covers to hide it, and re-check once if
+        // anything had to be fixed.
+        for round in 0..2 {
+            let base = if round == 0 { 0.0 } else { 0.5 };
+            self.tell(Step::Verify, base, "exporting a draft to check");
+            let _ = std::fs::remove_file(&draft);
+            let spec = ExportSpec {
+                output: draft.to_string_lossy().into_owned(),
+                width: Some(DRAFT_WIDTH),
+                height: Some(draft_height),
+                codec: Some("h264".into()),
+                preset: Some("veryfast".into()),
+                crf: Some(28),
+                ..ExportSpec::default()
+            };
+            let began = Instant::now();
+            self.export_and_wait(spec, Step::Verify)?;
+            log::info!(
+                "verify round {round}: draft exported in {:.1} s",
+                began.elapsed().as_secs_f64()
+            );
+            let ai = self.env.ai.name().to_owned();
+            self.tell(
+                Step::Verify,
+                base + 0.25,
+                &format!("asking {ai} what old text is left"),
+            );
+            let video = self.upload(&draft)?;
+            let prompt = self.prompt(
+                "verify",
+                &[("text_language", &self.env.profile.gemini_text_language)],
+            );
+            let schema = analysis::texts_schema();
+            let began = Instant::now();
+            let reply = self.ask_json(&prompt, std::slice::from_ref(&video), &schema)?;
+            log::info!(
+                "verify round {round}: {ai} answered in {:.1} s",
+                began.elapsed().as_secs_f64()
+            );
+            let leftovers = leftovers(analysis::parse(reply, info.duration)?, round);
+            if leftovers.is_empty() {
+                log::info!("no old text left after verify round {round}");
+                break;
+            }
             log::info!("{} leftover text(s) in round {round}", leftovers.len());
             let began = Instant::now();
             let placed_before = kept.covers.len();
@@ -2551,6 +2555,32 @@ fn colours_near<'a>(t: &ScreenText, others: impl Iterator<Item = &'a ScreenText>
         .filter(|n| slot_overlap(area, n.box_permille) > SLOT_OVERLAP)
         .filter_map(|n| rgb_of(&n.bg_color))
         .collect()
+}
+
+/// Closes short gaps (<= 0.8 s) between consecutive covers in the same slot
+/// by extending the earlier cover's end to the later cover's start, so old
+/// burned-in text never flashes between back-to-back captions.
+fn close_slot_gaps(covers: &mut [CoverEntry]) {
+    const MAX_GAP: f64 = 0.8;
+    let texts: Vec<ScreenText> = covers.iter().enumerate().map(text_of).collect();
+    for i in 0..covers.len() {
+        let mut next_start: Option<f64> = None;
+        for j in 0..covers.len() {
+            if i == j || !same_slot(&texts[i], &texts[j]) {
+                continue;
+            }
+            if covers[j].start > covers[i].end {
+                let gap = covers[j].start - covers[i].end;
+                if gap <= MAX_GAP {
+                    next_start =
+                        Some(next_start.map_or(covers[j].start, |s| s.min(covers[j].start)));
+                }
+            }
+        }
+        if let Some(end) = next_start {
+            covers[i].end = end;
+        }
+    }
 }
 
 /// A placed cover as a screen text, for the slot rules.

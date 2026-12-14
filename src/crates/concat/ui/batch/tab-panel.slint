@@ -35,6 +35,7 @@ export struct BatchPanelData {
     pasted: string,
     export-path: string,
     caption: string,
+    script: string,
 }
 
 // The steps, one a row: done, under way with its bar, or to come.
@@ -478,6 +479,8 @@ export component BatchDoneStrip inherits Rectangle {
     callback open-folder(id: string);
     callback edit-manually();
 
+    property <bool> show-details: false;
+
     height: lines.preferred-height;
     background: Theme.panel;
 
@@ -554,10 +557,94 @@ export component BatchDoneStrip inherits Rectangle {
                 CopyChip { text: root.data.caption; }
             }
 
+            if root.data.script != "" || root.data.caption != "": Button {
+                label: I18n.t("batch.scriptAndCaption");
+                clicked => { root.show-details = !root.show-details; }
+            }
+
             if root.chat-mode: Button {
                 label: I18n.t("titleBar.editManually");
                 glyph: Glyph.film;
                 clicked => { root.edit-manually(); }
+            }
+        }
+
+        if root.show-details && (root.data.script != "" || root.data.caption != ""): HorizontalLayout {
+            spacing: 12px;
+            height: 140px;
+
+            if root.data.script != "": Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.field;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.line;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: I18n.t("batch.scriptLabel");
+                            color: Theme.fg-muted;
+                            font-size: Theme.fs-xs;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        CopyChip { text: root.data.script; }
+                    }
+
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-height: script-text.preferred-height;
+                        script-text := Text {
+                            width: parent.width;
+                            text: root.data.script;
+                            color: Theme.fg;
+                            font-size: Theme.fs-sm;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+
+            if root.data.caption != "": Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.field;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.line;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: I18n.t("batch.caption");
+                            color: Theme.fg-muted;
+                            font-size: Theme.fs-xs;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        CopyChip { text: root.data.caption; }
+                    }
+
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-height: caption-text.preferred-height;
+                        caption-text := Text {
+                            width: parent.width;
+                            text: root.data.caption;
+                            color: Theme.fg;
+                            font-size: Theme.fs-sm;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
             }
         }
 

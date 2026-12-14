@@ -255,6 +255,10 @@ pub struct AssistantPane {
     generation: u64,
     /// The folder of the project the conversation is about.
     project: Option<String>,
+    /// Per-project chat history kept across tab switches, keyed by normalized
+    /// project folder path, so switching between multiple videos never loses
+    /// the Claude conversation.
+    saved: std::collections::HashMap<String, Chat>,
     /// The model the conversation runs, or is starting on, as `--model`
     /// takes it: an alias or a full ID.
     model: String,
@@ -285,6 +289,11 @@ impl AssistantPane {
                 let starting = !self.open;
                 self.open = true;
                 if starting || self.phase == Phase::Idle {
+                    if let Some(p) = open_project(studio)
+                        && self.chat.items.is_empty()
+                    {
+                        self.restore_chat(&p);
+                    }
                     self.begin(studio);
                 }
                 self.ask_account_once(studio);
@@ -293,17 +302,22 @@ impl AssistantPane {
             AssistantMsg::Shown => {
                 if !self.open {
                     self.open = true;
+                    if let Some(p) = open_project(studio)
+                        && self.chat.items.is_empty()
+                    {
+                        self.restore_chat(&p);
+                    }
                     self.begin(studio);
                 }
                 self.ask_account_once(studio);
             }
             AssistantMsg::Hidden => {
-                // Closed, the conversation is over: opened again, it is a
-                // new one, with nothing on screen Claude would not know.
+                // Keep the conversation saved for this project so reopening
+                // or switching tabs back restores the full chat history.
                 if self.open {
                     self.open = false;
+                    self.save_chat();
                     self.end(studio);
-                    self.chat.clear();
                 }
             }
             AssistantMsg::ProjectChanged => {
@@ -314,9 +328,12 @@ impl AssistantPane {
                 if project.is_some() && project == self.project && self.phase != Phase::Idle {
                     return;
                 }
-                self.chat.clear();
-                if project.is_some() {
-                    if self.project.is_some() || self.phase == Phase::NoProject {
+                self.save_chat();
+                if let Some(next) = project {
+                    self.restore_chat(&next);
+                    if self.chat.items.is_empty()
+                        && (self.project.is_some() || self.phase == Phase::NoProject)
+                    {
                         self.chat
                             .notice(Notice::NewProject(studio.project_name.clone()));
                     }
@@ -363,6 +380,9 @@ impl AssistantPane {
             AssistantMsg::NewChat => {
                 self.open = true;
                 self.chat.clear();
+                if let Some(project) = &self.project {
+                    self.saved.remove(&project_key(project));
+                }
                 self.begin(studio);
                 focus_soon();
             }
@@ -521,6 +541,25 @@ impl AssistantPane {
         }
     }
 
+    /// Saves the current project's conversation before switching tabs or hiding.
+    fn save_chat(&mut self) {
+        if let Some(project) = &self.project {
+            let mut chat = std::mem::take(&mut self.chat);
+            chat.running = false;
+            if !chat.items.is_empty() {
+                self.saved.insert(project_key(project), chat);
+            }
+        } else {
+            self.chat.clear();
+        }
+    }
+
+    /// Restores a previously saved conversation for `project`, if any.
+    fn restore_chat(&mut self, project: &str) {
+        self.chat = self.saved.remove(&project_key(project)).unwrap_or_default();
+        self.chat.running = false;
+    }
+
     /// A conversation, from the start: the CLI looked for and its sign-in
     /// asked about on a thread of its own, the rest once that answers. One
     /// already running is ended first.
@@ -567,11 +606,12 @@ impl AssistantPane {
             let model = self.model.clone();
             let mut config = Config::new(claude, model.clone(), folder(&studio.host.dirs));
             config.mcp = Some(McpServer::window(exe, address.to_string(), token));
-            config.system_prompt = Some(system_prompt(
-                &project,
-                &exports,
-                &reply_language(&studio.host.dirs),
-            ));
+            let mut prompt = system_prompt(&project, &exports, &reply_language(&studio.host.dirs));
+            if let Some(recap) = history_recap(&self.chat) {
+                prompt.push_str("\n\n");
+                prompt.push_str(&recap);
+            }
+            config.system_prompt = Some(prompt);
             let inbox = Arc::new(Inbox {
                 generation: self.generation,
                 events: Mutex::new(Vec::new()),
@@ -1967,4 +2007,72 @@ mod tests {
             assert!(card.retry, "{problem:?} can be tried again");
         }
     }
+
+    #[test]
+    fn chat_history_survives_switching_between_projects() {
+        let mut pane = AssistantPane::default();
+        pane.project = Some(r"C:\Videos\PAO Batch\vid-a".into());
+        pane.chat
+            .items
+            .push(chat::Item::User("Fix caption 1".into()));
+        pane.chat
+            .items
+            .push(chat::Item::Reply("Done fixing caption 1.".into()));
+
+        pane.save_chat();
+        pane.project = Some(r"C:\Videos\PAO Batch\vid-b".into());
+        pane.restore_chat(r"C:\Videos\PAO Batch\vid-b");
+        assert!(pane.chat.items.is_empty());
+        pane.chat
+            .items
+            .push(chat::Item::User("Shorten intro".into()));
+
+        pane.save_chat();
+        pane.project = Some(r"C:\Videos\PAO Batch\vid-a".into());
+        pane.restore_chat(r"C:\Videos\PAO Batch\vid-a");
+        assert_eq!(pane.chat.items.len(), 2);
+        let recap = history_recap(&pane.chat).expect("recap present");
+        assert!(recap.contains("Fix caption 1"));
+        assert!(recap.contains("Done fixing caption 1."));
+    }
+}
+
+fn project_key(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        trimmed.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn history_recap(chat: &Chat) -> Option<String> {
+    let mut turns: Vec<String> = chat
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            chat::Item::User(text) if !text.trim().is_empty() => {
+                Some(format!("User: {}", text.trim()))
+            }
+            chat::Item::Reply(text) if !text.trim().is_empty() => {
+                Some(format!("Assistant: {}", text.trim()))
+            }
+            _ => None,
+        })
+        .collect();
+    if turns.is_empty() {
+        return None;
+    }
+    if turns.len() > 8 {
+        turns = turns.split_off(turns.len() - 8);
+    }
+    let mut body = String::from("## Earlier conversation in this project tab (for continuity)\n");
+    for line in turns {
+        if body.len() + line.len() + 1 > 3500 {
+            break;
+        }
+        body.push_str(&line);
+        body.push('\n');
+    }
+    Some(body)
 }

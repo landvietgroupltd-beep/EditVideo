@@ -68,10 +68,16 @@ pub struct MovingCover {
     pub keys: Vec<CoverKey>,
 }
 
-/// Growth of the box on each side, as a share of its own size.
-const GROW: f64 = 0.04;
-/// The corner radius as a share of the box's height.
-const RADIUS: f64 = 0.2;
+/// Growth of the box on each side, as a share of its own size: 10% each
+/// side (20% total) so old letters never peek out at the edges.
+const GROW: f64 = 0.10;
+/// Minimum extra margin on each side as a fraction of frame width/height,
+/// so even narrow or short boxes comfortably cover the old text.
+const MIN_PAD_X: f64 = 0.016;
+const MIN_PAD_Y: f64 = 0.016;
+/// The corner radius as a share of the box's height: visibly rounded pill
+/// corners that look clean over video.
+const RADIUS: f64 = 0.28;
 /// Pieces of one caption whose times are this close, in seconds (two
 /// frames at 30 fps), are one moving caption.
 pub(crate) const TOUCH: f64 = 0.07;
@@ -83,11 +89,13 @@ const HOLD: f64 = 1.0 / 60.0;
 /// The grown box as frame fractions: centre x, centre y, width, height.
 fn grown(box_permille: [u16; 4]) -> (f64, f64, f64, f64) {
     let [x, y, w, h] = box_permille.map(|v| f64::from(v) / 1000.0);
+    let pad_x = (w * GROW).max(MIN_PAD_X);
+    let pad_y = (h * GROW).max(MIN_PAD_Y);
     (
         x + w / 2.0,
         y + h / 2.0,
-        w * (1.0 + 2.0 * GROW),
-        h * (1.0 + 2.0 * GROW),
+        (w + 2.0 * pad_x).min(1.0),
+        (h + 2.0 * pad_y).min(1.0),
     )
 }
 
@@ -442,15 +450,16 @@ mod tests {
         assert_eq!(start, 1.0);
         assert_eq!(duration, Some(2.0));
         assert!((offset_y.unwrap() - 0.24).abs() < 1e-9);
-        assert!(style.max_width >= 0.83, "{}", style.max_width);
-        assert!((style.max_height - 0.08 * 1.08).abs() < 1e-9);
+        assert!(style.max_width >= 0.95, "{}", style.max_width);
+        let expected_h = 0.08 + 2.0 * (0.08 * GROW).max(MIN_PAD_Y);
+        assert!((style.max_height - expected_h).abs() < 1e-9);
         assert_eq!(style.background, "#ffd400");
-        assert!((style.background_radius - 0.2 * 0.08 * 1.08).abs() < 1e-9);
+        assert!((style.background_radius - RADIUS * expected_h).abs() < 1e-9);
         assert_eq!(style.color, "#111111");
         assert_eq!(style.content, "Order now");
         assert!(!style.shadow);
         assert_eq!(style.align, TextAlign::Center);
-        assert!(style.font_size <= 0.6 * 0.08 * 1.08 + 1e-12);
+        assert!(style.font_size <= 0.6 * expected_h + 1e-12);
         let Command::SetClipTransform {
             clip_id,
             offset_x,
@@ -477,8 +486,9 @@ mod tests {
         );
         // One word starts at 60 % of the box's height and steps down at
         // most once for the air around it.
+        let h = 0.1 + 2.0 * (0.1 * GROW).max(MIN_PAD_Y);
         assert!(
-            short.font_size <= 0.6 * 0.1 * 1.08 + 1e-12 && short.font_size > 0.5 * 0.1 * 1.08,
+            short.font_size <= 0.6 * h + 1e-12 && short.font_size > 0.5 * h,
             "{}",
             short.font_size
         );
