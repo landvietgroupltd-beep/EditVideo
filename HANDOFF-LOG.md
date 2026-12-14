@@ -128,3 +128,24 @@ Ran 3 copied reference jobs in a row (`ram-1` = `f032`, `ram-2` = `29e9`, `ram-3
 ### Task 5 — Final checks & docs
 - Updated `docs/HUONG-DAN-PAO.md` (Vietnamese) with a paragraph explaining ad-safe mode, noting that it does not edit images (slim-waist shots can still be rejected), and reminding the user to set ad audience to 18+.
 - Verified `cargo test -p concat-batch` (152 passed), `cargo clippy -p concat-batch --all-targets -- -D warnings` (exit 0), `cargo clippy -p concat --all-targets -j 1 -- -D warnings` (exit 0), `cargo fmt --check` (exit 0), and `python scripts/locales.py --check` (exit 0, 1512 lines, 0 missing, 0 stale).
+
+## Handoff 3 — pick the voice in the app (+ Opus default)
+
+### Commits
+- **`2a15268d`** — **Task 1 (Data & JobSpec):** added 4 voice presets (`lyn-en`, `lyn-taglish`, `boy-en`, `boy-taglish`) with `en`/`vi` labels, `voice_id`, `gender`, `voice_style`, and bundled 10 s sample mp3s in `src/crates/concat-batch/assets/voice-samples/` (embedded via `lang::sample_bytes`, no network). Added `JobSpec.voice: Option<String>` (serde default `None` keeps legacy gender + Taglish behaviour identically), `LanguageProfile::resolve_voice` (selects `voice_id`, `elevenlabs_language_code`, and English/Taglish `voice_language` for both Script and long-line Rewrite; older user `batch-languages.json` files without `voices` inherit bundled presets automatically). 155 `concat-batch` tests + clippy clean.
+- **`1a5b175f`** — **User request (Opus default):** changed default Claude assistant model in `src/crates/concat/src/panes/assistant.rs` from `sonnet` to `opus` and updated its unit tests.
+- **`add29c05`** — **Task 2 (UI — choose & preview):** added `Preferences.batch_voice`, `JobSettings.voice`, `Tab.voice`, `Supervisor::set_voice`, and `Studio::preview_voice_sample` / `stop_voice_preview` / `previewing_voice` in `source.rs` (plays bundled mp3 samples offline through engine `host.playback`, works with or without an open project; pressing again or switching preset stops playback). Added Voice preset dropdown + `▶ Preview` / `■ Stop` button in Settings › Batch, Batch Add Dialog, and Queued Tab Panel; synced all 27 locales (`locales.py --check` exit 0, 1514 lines, 0 missing, 0 stale; dropped unused `batch.male`/`batch.female`); `cargo check -p concat` and 73 `concat` batch/prefs/assistant tests passed.
+
+### Task 3 — Real check (`voice-boy-en` and `voice-lyn-taglish`, rebuilt `E:\PAO\PAO.exe`)
+- **App build:** `E:\pao-deps\build-pao.ps1` (with `CARGO_INCREMENTAL=0`) succeeded in 9m 09s (`BUILD_EXIT=0`).
+- **`E:\pao-agy-test\voice-boy-en` (`"voice": "boy-en"`, from Script onward):**
+  - Exit 0, total **52.5 s** (Script 8.1 s, Voice 17.5 s, Build 10.9 s, Verify 0.0 s, Export 7.1 s, Caption 6.8 s), `result.json = "Done"` (0 review items), export duration `22.633333 s` (exact).
+  - Audio listened directly (`audio.mp3`): clearly **male** voice (Boy Advertising), **100% pure English** with zero Taglish words (`na`, `po`, `lang`, `kasi`, `may`), every line fits its time window cleanly.
+- **`E:\pao-agy-test\voice-lyn-taglish` (`"voice": "lyn-taglish"`, from Script onward):**
+  - Exit 0, total **56.5 s** (Script 7.4 s, Voice 22.8 s, Build 12.3 s, Verify 0.0 s, Export 7.0 s, Caption 5.8 s), `result.json = {"NeedsReview":["00:10 line does not fit"]}`, export duration `22.633333 s` (exact).
+  - Audio listened directly (`audio.mp3`): clearly **female** voice (Lyn Advertising) speaking natural Taglish, matching previous output.
+- **GUI Preview check:** could not drive interactive Slint button clicks in the headless Windows session; verified offline sample embedding (`lang::tests::default_profile_is_philippines_with_four_voice_presets` checks all 4 bundled mp3s), UI compilation (`cargo check -p concat`), and engine playback wiring in `source.rs`.
+
+### Task 4 — Final checks & docs
+- Updated `docs/HUONG-DAN-PAO.md` (Vietnamese) with a paragraph on choosing and previewing the 4 voice presets and keeping both voices in ElevenLabs › My Voices.
+- Verified `cargo test -p concat-batch` (155 passed), `cargo clippy -p concat-batch --all-targets -- -D warnings` (exit 0), `cargo clippy -p concat --all-targets -j 1 -- -D warnings` (exit 0), `cargo fmt --check` (exit 0), and `python scripts/locales.py --check` (exit 0, 1514 lines, 0 missing, 0 stale).
