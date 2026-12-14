@@ -28,6 +28,9 @@ pub struct VoiceLine {
     pub seg: usize,
     /// The line to speak.
     pub text: String,
+    /// Optional Vietnamese translation of `text` for editor review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vi: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,10 +53,11 @@ pub fn schema() -> Value {
                     "type": "OBJECT",
                     "properties": {
                         "seg": {"type": "INTEGER", "description": "The segment's index, as given."},
-                        "text": {"type": "STRING", "description": "The line to speak."}
+                        "text": {"type": "STRING", "description": "The line to speak."},
+                        "vi": {"type": "STRING", "description": "Natural Vietnamese translation of text for the editor to review."}
                     },
-                    "required": ["seg", "text"],
-                    "propertyOrdering": ["seg", "text"]
+                    "required": ["seg", "text", "vi"],
+                    "propertyOrdering": ["seg", "text", "vi"]
                 }
             },
             "texts": {
@@ -247,5 +251,19 @@ mod tests {
         );
         assert!(!a.texts[2].keep, "t3 caption flipped to keep=false");
         assert!(a.texts[3].keep, "t4 packaging remains keep=true");
+    }
+
+    #[test]
+    fn voice_line_vi_translation_round_trips_and_is_optional() {
+        let with_vi = json!({
+            "voice": [
+                {"seg": 0, "text": "Hello po", "vi": "Xin chào ạ"},
+                {"seg": 1, "text": "Order na"}
+            ],
+            "texts": [{"id": "t1", "text": "Hi"}, {"id": "t2", "text": "Hey"}]
+        });
+        let s = parse(with_vi, &analysis()).unwrap();
+        assert_eq!(s.voice[0].vi.as_deref(), Some("Xin chào ạ"));
+        assert_eq!(s.voice[1].vi, None);
     }
 }

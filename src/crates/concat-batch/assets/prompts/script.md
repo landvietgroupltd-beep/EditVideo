@@ -16,6 +16,7 @@ Write one line for each voice segment, in {{voice_language}}. `seg` is the segme
 {{seconds}}
 
 - Write numbers as digits, exactly as in the original.
+- For each voice segment, also include `vi`: a clear, natural Vietnamese translation of your `text` line so the Vietnamese editor can review what the voiceover says.
 - It must sound like a real person speaking, not a written translation.
 - If the voice language is Taglish: write natural Tagalog–English code-switching the way Filipino online sellers speak on Facebook Live and in ads. Use everyday Tagalog for the flow and connecting words, English where Filipinos naturally use it. Product names, numbers and stock sales phrases stay in English ("order now", "free delivery", "limited stock", "buy 3 get 1 free", "cash on delivery"). Use polite "po" sparingly and naturally. Avoid deep or formal Tagalog.
 

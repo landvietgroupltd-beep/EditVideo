@@ -1416,8 +1416,40 @@ impl Job<'_> {
             &exports.join(format!("{}-caption.txt", self.name())),
             text.as_bytes(),
         )?;
+        let script_txt = format_script_export(&script);
+        if !script_txt.is_empty() {
+            write_file(
+                &exports.join(format!("{}-script.txt", self.name())),
+                script_txt.as_bytes(),
+            )?;
+        }
         write_file(&self.file(Step::Caption.file()), text.as_bytes())
     }
+}
+
+/// Readable voiceover script (with Vietnamese translation when present) and
+/// on-screen texts saved beside the export.
+fn format_script_export(script: &Script) -> String {
+    let mut out = Vec::new();
+    if !script.voice.is_empty() {
+        out.push("VOICE:".to_owned());
+        for (i, line) in script.voice.iter().enumerate() {
+            out.push(format!("{}. {}", i + 1, line.text.trim()));
+            if let Some(vi) = line.vi.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(format!("   → {vi}"));
+            }
+        }
+    }
+    if !script.texts.is_empty() {
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push("TEXT:".to_owned());
+        for (i, line) in script.texts.iter().enumerate() {
+            out.push(format!("{}. {}", i + 1, line.text.trim()));
+        }
+    }
+    out.join("\n")
 }
 
 /// Offending lines in `script` for the one-shot ad-safe retry prompt.
@@ -3013,6 +3045,7 @@ mod tests {
             voice: vec![VoiceLine {
                 seg: 0,
                 text: line.into(),
+                vi: None,
             }],
             texts: Vec::new(),
         })
@@ -3454,6 +3487,7 @@ mod tests {
             voice: vec![VoiceLine {
                 seg: 0,
                 text: "₱500 lang".into(),
+                vi: None,
             }],
             texts: vec![crate::script::TextLine {
                 id: "t1".into(),
@@ -4006,6 +4040,7 @@ mod tests {
             voice: vec![VoiceLine {
                 seg: 0,
                 text: "Order na".into(),
+                vi: None,
             }],
             texts: Vec::new(),
         };

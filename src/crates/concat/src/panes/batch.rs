@@ -789,6 +789,9 @@ fn read_script_summary(project_dir: &std::path::Path) -> String {
         out.push("VOICE:".to_owned());
         for (i, line) in script.voice.iter().enumerate() {
             out.push(format!("{}. {}", i + 1, line.text.trim()));
+            if let Some(vi) = line.vi.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(format!("   → {vi}"));
+            }
         }
     }
     if !script.texts.is_empty() {

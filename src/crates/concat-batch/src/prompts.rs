@@ -33,6 +33,8 @@ fn bundled(name: &str) -> Option<&'static str> {
 fn retired(name: &str) -> &'static [&'static str] {
     match name {
         "analyze" => &[include_str!("../assets/prompts/retired/analyze-1.md")],
+        "script" => &[include_str!("../assets/prompts/retired/script-1.md")],
+        "script-adsafe" => &[include_str!("../assets/prompts/retired/script-adsafe-1.md")],
         _ => &[],
     }
 }
