@@ -77,12 +77,10 @@ pub struct JobSpec {
 /// free tier serves.
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash";
 /// The Antigravity model a job uses when none is named, and so the one
-/// that reads the video in Analyze. The light model: on the reference
-/// jobs it read a video in 25-32 s with the short analyze prompt, where
-/// `gemini-4-carbon-medium` took 149-198 s, and found the same captions
-/// (its voice times are then set on the separated voice stem, see
-/// `wav::align_voice`). A heavier model chosen in Settings still applies.
-pub const DEFAULT_AGY_MODEL: &str = "gemini-4-carbon-low";
+/// that reads the video in Analyze and Verify. Uses the highest-accuracy
+/// multimodal Gemini model (`gemini-4-carbon-high`) for the most accurate
+/// text-box detection, timestamps, and leftover checks.
+pub const DEFAULT_AGY_MODEL: &str = "gemini-4-carbon-high";
 /// The Antigravity model the text-only translation and copywriting steps use
 /// (Script, long-line Rewrite, Caption): the highest Antigravity model
 /// (`claude-opus-5-5-high`) for the best translation and voiceover quality,
@@ -242,7 +240,7 @@ mod tests {
         let spec: JobSpec = serde_json::from_str(old).unwrap();
         assert_eq!(spec.ai_backend, AiBackend::Auto);
         assert_eq!(spec.agy_model, DEFAULT_AGY_MODEL);
-        assert_eq!(spec.agy_model, "gemini-4-carbon-low");
+        assert_eq!(spec.agy_model, "gemini-4-carbon-high");
         assert_eq!(spec.gemini_model, "gemini-3.5-flash");
         assert!(spec.verify);
         assert!(!spec.voice_single_take);
