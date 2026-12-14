@@ -82,10 +82,10 @@ pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash";
 /// text-box detection, timestamps, and leftover checks.
 pub const DEFAULT_AGY_MODEL: &str = "gemini-4-carbon-high";
 /// The Antigravity model the text-only translation and copywriting steps use
-/// (Script, long-line Rewrite, Caption): the highest Antigravity model
-/// (`claude-opus-5-5-high`) for the best translation and voiceover quality,
-/// falling back to the job's video model if unavailable.
-pub const FAST_AGY_MODEL: &str = "claude-opus-5-5-high";
+/// (Script, long-line Rewrite, Caption): the highest Gemini model on
+/// Antigravity (`gemini-4-carbon-high`), using Antigravity's Gemini quota
+/// rather than the separate third-party Claude quota.
+pub const FAST_AGY_MODEL: &str = "gemini-4-carbon-high";
 
 fn default_gemini_model() -> String {
     DEFAULT_GEMINI_MODEL.to_owned()
