@@ -75,14 +75,14 @@ pub struct ModelChoice {
 /// project`, so the person's own Claude Code settings are not read.
 pub const MODELS: [ModelChoice; 5] = [
     ModelChoice {
-        alias: "sonnet",
-        label: || t("assistant.modelSonnet"),
-        note: || t("assistant.modelSonnetNote"),
-    },
-    ModelChoice {
         alias: "opus",
         label: || t("assistant.modelOpus"),
         note: || t("assistant.modelOpusNote"),
+    },
+    ModelChoice {
+        alias: "sonnet",
+        label: || t("assistant.modelSonnet"),
+        note: || t("assistant.modelSonnetNote"),
     },
     ModelChoice {
         alias: "haiku",
@@ -1698,9 +1698,9 @@ mod tests {
     }
 
     #[test]
-    fn sonnet_is_the_model_unless_another_is_chosen() {
-        assert_eq!(model_of(""), "sonnet");
-        assert_eq!(model_of("nonsense"), "sonnet");
+    fn opus_is_the_model_unless_another_is_chosen() {
+        assert_eq!(model_of(""), "opus");
+        assert_eq!(model_of("nonsense"), "opus");
         for alias in ["sonnet", "opus", "haiku", "fable", "default"] {
             assert_eq!(model_of(alias), alias);
         }
@@ -1743,18 +1743,18 @@ mod tests {
 
     #[test]
     fn picking_a_model_lets_a_typed_id_go_and_the_same_one_changes_nothing() {
-        let mut chosen = prefs("sonnet", "");
-        assert_eq!(pick_model(&mut chosen, 0), None, "already Sonnet");
-        assert_eq!(pick_model(&mut chosen, 1).as_deref(), Some("opus"));
-        assert_eq!(chosen, prefs("opus", ""));
-        let mut typed = prefs("opus", "claude-sonnet-5");
+        let mut chosen = prefs("opus", "");
+        assert_eq!(pick_model(&mut chosen, 0), None, "already Opus");
+        assert_eq!(pick_model(&mut chosen, 1).as_deref(), Some("sonnet"));
+        assert_eq!(chosen, prefs("sonnet", ""));
+        let mut typed = prefs("sonnet", "claude-sonnet-5");
         // The ID's own row, and a row past the list: nothing.
         assert_eq!(pick_model(&mut typed, MODELS.len() as i32), None);
         assert_eq!(pick_model(&mut typed, -1), None);
-        assert_eq!(typed, prefs("opus", "claude-sonnet-5"));
+        assert_eq!(typed, prefs("sonnet", "claude-sonnet-5"));
         // The alias it already had is a change while the ID stood before it.
-        assert_eq!(pick_model(&mut typed, 1).as_deref(), Some("opus"));
-        assert_eq!(typed, prefs("opus", ""));
+        assert_eq!(pick_model(&mut typed, 1).as_deref(), Some("sonnet"));
+        assert_eq!(typed, prefs("sonnet", ""));
     }
 
     #[test]
